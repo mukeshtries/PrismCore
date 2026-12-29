@@ -1,7 +1,14 @@
+# Python
 __pycache__/
 *.py[cod]
+*.egg-info/
+/build/
+/dist/
+.venv/
 .ruff_cache/
+
+# Generated runs and logs
+/runs/
+/logs/
+
 .DS_Store
-/Codex-Setup/runs/
-/Codex-Setup/logs/*
-!/Codex-Setup/logs/verification.json
