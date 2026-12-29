@@ -7,7 +7,7 @@ from ..config import Config
 from ..evaluation.evaluator import evaluation_key
 from ..evaluation.task import Task
 from ..orchestration.search import Candidate, Schedule, Track, Tree, better, decide
-from ..providers.base import Reply
+from ..providers.base import INFRA, Reply
 from ..serialization import digest
 from ..workers.protocol import directions, text
 from ..workers.worker import Context, Worker
@@ -48,6 +48,7 @@ class State:
         self.directions = {}
         self.tracks = {}
         self.active = {}
+        self.held = {}
         self.pending = {}
         self.candidates = {}
         self.best = None
@@ -113,7 +114,7 @@ class State:
             return []
         if not self.tracks:
             node = self.next_node()
-            if node is not None and not self.active:
+            if node is not None and not self.active and not self.held:
                 return [
                     (
                         "root" if not node else "group",
@@ -134,7 +135,7 @@ class State:
                 ready.append((role, t.name))
         return ready
 
-    def start(self, call, role, actor):
+    def start(self, call, role, actor, began=0):
         if (role, actor) not in self.ready() or not self.budget.admit(call):
             raise ValueError("invalid assignment admission")
         context = self.worker.context
@@ -165,6 +166,7 @@ class State:
             round=request.round,
             parent=parent and parent.id,
             reference=ref and ref.id,
+            began=began,
             milestone=time,
             allowance=self.cfg.assignment_tokens,
             reservation=self.cfg.reserve,
@@ -208,7 +210,7 @@ class State:
 
     def proposal(self, request, parent, result):
         """The candidate a worker left behind, or the exact reason there is none to evaluate."""
-        if result.refused:
+        if result.refused and not result.export:
             return None, result.error or "the call was refused"
         if result.artifact is None:
             return None, result.artifact_error or result.error or "no artifact was collected"
@@ -223,7 +225,8 @@ class State:
         return result.artifact, None
 
     def reply(self, call, response, elapsed):
-        request, parent, ref, batch, node, time = self.active.pop(call)
+        held = self.held.pop(call, None)
+        request, parent, ref, batch, node, time = held or self.active.pop(call)
         result = Reply(**response)
         if elapsed < self.budget.elapsed or not isfinite(elapsed):
             raise ValueError("invalid clock")
@@ -232,6 +235,20 @@ class State:
         self.observe(call, request, result)
         role, actor = request.role, request.actor
         effect = dict(charge=charge, triggered=self.cross(), status="ok")
+        fault = result.fault
+        if not fault and (result.error or result.refused):
+            fault = (
+                "interrupted" if result.refused or result.error in ("interrupted", "cancelled") else "output"
+            )
+        if fault in INFRA and not result.export:
+            # Keep the assignment. The round, the history and any combination or batch stay as they were.
+            self.held[call] = (request, parent, ref, batch, node, time)
+            if role in ("worker", "receiver"):
+                self.tracks[actor].busy = True
+            # The assignment is still in flight, so a soft limit must not drop it.
+            self.budget.active.add(call)
+            effect.update(status=fault, reason=result.error or fault, held=True)
+            return effect
         failed = result.error or result.refused
         if role in ("root", "group"):
             try:
@@ -438,7 +455,7 @@ class State:
         )
 
     def boundary(self, reason, elapsed):
-        if self.active or self.pending:
+        if self.active or self.pending or (self.held and reason != "paused"):
             raise ValueError("incomplete wake")
         if elapsed < self.budget.elapsed or not isfinite(elapsed):
             raise ValueError("invalid clock")

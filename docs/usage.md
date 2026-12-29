@@ -45,7 +45,7 @@ prismcore preview --measured runs/demo-a
 
 The preview reports planned invocations and the upper bound on exchange batches. With unbounded rounds the worker count is unknown and the preview shows null. Without matching measured role averages, usage is unknown. `--prices` accepts a JSON object with per-token prices for input, cached_input and output in one currency. `--cost` sets a limit in that currency. Prices have no built-in defaults. Cached input and reasoning are included in input and output respectively. The report splits reported, estimated and simulated tokens.
 
-Admission reserves `--reserve` tokens per active call. Partial usage adds `--max-response` tokens. Missing usage, including a turn that counts no input tokens, uses the largest completed call of that role or the reservation. After `--min-samples` samples the estimator caps the estimate at twice the fastest observed role rate times duration, with reported usage as a floor. Missing usage never rejects a reply. A live run must set `--reserve` and `--max-response`. A scripted run uses the scripted provider's own values, 256 and 128. Reservations do not advance migration clocks.
+Admission reserves `--reserve` tokens per active call. Partial usage adds `--max-response` tokens. Missing usage, including a turn that counts no input tokens, uses the largest completed call of that role or the reservation. After `--min-samples` samples the estimator caps the estimate at twice the fastest observed role rate times duration, with reported usage as a floor. Missing usage never rejects a reply. A live run must set `--reserve`, `--max-response`, `--backoff` and `--outage`. A scripted run uses the scripted provider's own values, 256, 128, 0.05 and 2. Reservations do not advance migration clocks. A transient provider failure is retried with backoff. A usage limit, an authentication failure, or an outage longer than `--outage` pauses the run.
 
 A soft limit prevents new assignments while admitted calls settle. `--hard` interrupts active agents on exhaustion. Whatever an interrupted worker left in its artifact file is still evaluated. An agent call has no time limit of its own. It ends with the run's wall time, or after `--call-timeout` seconds when that is set. `--assignment-tokens` is off by default. The evaluator admits each uncached batch atomically against the instance limit. Final repeats use the same evaluation budget. A final score can be null when the budget runs out.
 
@@ -89,7 +89,7 @@ prismcore resume runs/branch
 prismcore audit runs/branch
 ```
 
-Pause closes admission and interrupts active agents after `--grace` seconds, with the commands they started. The default is 0 for a live run and one second for a scripted run. Admitted evaluations settle. Resume preserves pending combinations and reconciles durable evaluation IDs. An evaluation interrupted before its result was recorded has a charged infrastructure failure. A fork requires a clean boundary with no open wake or pairing. It copies the prefix, starts a fresh budget and records inherited totals separately. Rounds are absolute per-track totals. A round schedule on a fork starts from the recorded offset.
+Pause closes admission and interrupts active agents after `--grace` seconds, with the commands they started. The default is 0 for a live run and one second for a scripted run. Admitted evaluations settle. A half-finished file is not scored as that round's attempt. Resume restarts the same assignment from its partly edited workspace, preserves pending combinations and reconciles durable evaluation IDs. An interrupted call is charged from its real elapsed time. An evaluation interrupted before its result was recorded has a charged infrastructure failure. A fork requires a clean boundary with no open wake or pairing. It copies the prefix, starts a fresh budget and records inherited totals separately. Rounds are absolute per-track totals. A round schedule on a fork starts from the recorded offset.
 
 ## New task
 
@@ -138,21 +138,23 @@ Only the public task text, support files and training feedback reach an agent. T
 
 ## Explicit live execution
 
-Live execution uses the saved ChatGPT subscription login from Codex CLI. Run `codex login status` and confirm it reports `Logged in using ChatGPT`. The adapter requires macOS sandbox-exec, file-based Codex authentication and a model in the local Codex catalog. Use a named profile, an explicit model, a token budget, a reservation and a maximum response. The following commands use shell variables supplied by the operator. Preview is offline.
+Live execution uses the saved ChatGPT subscription login from Codex CLI. Run `codex login status` and confirm it reports `Logged in using ChatGPT`. The adapter requires macOS sandbox-exec, file-based Codex authentication and a model in the local Codex catalog. Use a named profile, an explicit task, an explicit model, a token budget, a reservation, a maximum response, a retry backoff and an outage limit. A live run without `--task` is refused before any call. The following commands use shell variables supplied by the operator. Preview is offline.
 
 ```sh
 codex login status
 prismcore preview --live --profile reference --model "$SEARCH_MODEL" --tokens "$SEARCH_TOKENS" \
-  --reserve "$CALL_RESERVE" --max-response "$MAX_RESPONSE"
-prismcore run runs/live --live --profile reference --model "$SEARCH_MODEL" --tokens "$SEARCH_TOKENS" \
-  --reserve "$CALL_RESERVE" --max-response "$MAX_RESPONSE"
+  --reserve "$CALL_RESERVE" --max-response "$MAX_RESPONSE" --backoff "$CALL_BACKOFF" --outage "$CALL_OUTAGE"
+prismcore run runs/live --live --task "$SEARCH_TASK" --profile reference --model "$SEARCH_MODEL" \
+  --tokens "$SEARCH_TOKENS" --reserve "$CALL_RESERVE" --max-response "$MAX_RESPONSE" \
+  --backoff "$CALL_BACKOFF" --outage "$CALL_OUTAGE"
 ```
 
 For a single live worker call, use a fresh output path and run the solo profile for one round.
 
 ```sh
-prismcore run runs/live-smoke --live --profile solo --rounds 1 --model "$SEARCH_MODEL" --effort low \
-  --tokens "$SEARCH_TOKENS" --reserve "$CALL_RESERVE" --max-response "$MAX_RESPONSE"
+prismcore run runs/live-smoke --live --task "$SEARCH_TASK" --profile solo --rounds 1 --model "$SEARCH_MODEL" \
+  --effort low --tokens "$SEARCH_TOKENS" --reserve "$CALL_RESERVE" --max-response "$MAX_RESPONSE" \
+  --backoff "$CALL_BACKOFF" --outage "$CALL_OUTAGE"
 prismcore audit runs/live-smoke
 ```
 
@@ -164,4 +166,4 @@ Worker and receiver calls are agents. They run without the outer sandbox and wit
 
 Before any token is spent, the preflight inspects the tools each path offers on a loopback-only probe with no credentials or task data. It then runs `codex sandbox -P track` with the same profile and checks that a write inside the workspace works, that the CLI home, the saved login and `/tmp` cannot be read, that a loopback connection fails, and that the task's `check` command runs. Any failure stops the run with the reason.
 
-The adapter makes zero automatic retries and has no time limit of its own. Tool calls, commands and file changes are recorded and are never errors. Unknown event types are logged. The report counts input plus output once, with cached input and reasoning recorded as subsets.
+The adapter makes zero automatic retries and has no time limit of its own. The run retries only a transient failure. Tool calls, commands and file changes are recorded and are never errors. Unknown event types are logged. The report counts input plus output once, with cached input and reasoning recorded as subsets.

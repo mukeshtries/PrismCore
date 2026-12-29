@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 from ..process import kill
 from ..serialization import encode, parse
 from ..workers.protocol import schema
-from .base import Reply, collect, materialize
+from .base import Reply, collect, prepare
 
 # What an agent needs: the shell, reached through code mode by current models.
 SHELL = ("shell_tool", "shell_snapshot", "code_mode", "code_mode_only", "code_mode_host")
@@ -226,7 +226,22 @@ def parse_events(text):
         reply.body = parse(message) if message else None
     except (ValueError, TypeError, RecursionError):
         reply.body = None
+    if reply.error:
+        reply.fault = classify(reply.diagnostic)
+    elif not isinstance(reply.body, dict):
+        reply.fault = "output"
+        reply.error = reply.error or "unusable model output"
     return reply
+
+
+def classify(diagnostic):
+    """Map a CLI diagnostic to one failure class. Unusable output is decided by the caller."""
+    text = diagnostic.lower()
+    if any(token in text for token in ("401", "403", "unauthorized", "login", "authentication")):
+        return "auth"
+    if any(token in text for token in ("429", "rate limit", "usage limit", "quota exceeded", "quota")):
+        return "limit"
+    return "transient"
 
 
 def catalog_entry(home, model):
@@ -662,15 +677,18 @@ class Codex:
         check_login(status.stdout + status.stderr)
         return cmd, env, work, catalog
 
-    def call(self, request, cancel):
+    def call(self, request, cancel, root=None):
         if not self.ready:
             raise ValueError("preflight required")
         if cancel.is_set():
-            return Reply(error="cancelled", refused=True)
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp).resolve()
+            return Reply(error="cancelled", refused=True, fault="interrupted")
+        owned = root is None
+        tmp = tempfile.TemporaryDirectory() if owned else None
+        try:
+            root = Path(tmp.name).resolve() if owned else Path(root).resolve()
+            root.mkdir(mode=0o700, parents=True, exist_ok=True)
             cmd, env, work, catalog = self.session(root, request.agent)
-            materialize(request, work)
+            prepare(request, work)
             # The output schema stays outside the workspace, where an agent cannot change it.
             path = root / "schema.json"
             path.write_text(encode(schema(request.role)))
@@ -704,9 +722,23 @@ class Codex:
                 reply.diagnostic += stderr.decode(errors="replace")
                 reply.duration = time.monotonic() - start
                 reply.workspace = str(work)
-                if interrupted or proc.returncode:
-                    reply.error = "interrupted" if interrupted else reply.error or "process failed"
+                if interrupted:
+                    reply.error = "interrupted"
+                    reply.fault = "interrupted"
+                elif reply.fault != "output" and (reply.error or proc.returncode):
+                    reply.error = reply.error or "process failed"
+                    reply.fault = classify(reply.diagnostic)
+                    generated = any(
+                        isinstance(turn, dict) and (turn.get("input") or turn.get("output"))
+                        for turn in reply.turns
+                    )
+                    # The CLI may open a turn and still generate nothing. That refusal costs nothing.
+                    if reply.fault in ("transient", "limit", "auth") and not generated:
+                        reply.refused = True
+                        reply.turns = []
                 if request.artifact:
-                    # Whatever the file holds now is the worker's export, also after an interruption.
                     reply.artifact, reply.artifact_error = collect(request, work)
                 return reply
+        finally:
+            if tmp:
+                tmp.cleanup()

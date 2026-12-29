@@ -10,7 +10,7 @@ Follows Polyphonic Agents (arXiv 2612.30761), Sections 4 and A.3 and Appendix D 
 | solo | One worker with the task as its instruction, no direction generator or exchange. |
 | offline | The demo. Scripted provider and deterministic clock. Can exercise any topology. No network or billable model calls. It alone sets a small budget: three rounds, 10,000 tokens, 10,000 evaluations and dispatch-order commits. |
 
-Default CLI execution to offline. Keep live profile selection explicit. Do not shrink a reference run silently. No other profile carries a default budget or round count. A live run must state its reservation and maximum response. A scripted run takes the scripted provider's own, 256 and 128 tokens. Provide migration-off and round-based schedule switches for controlled comparisons.
+Default CLI execution to offline. Keep live profile selection explicit. Do not shrink a reference run silently. No other profile carries a default budget or round count. A live run must state its reservation, maximum response, backoff and outage, and it must name a task. A scripted run takes the scripted provider's own values. Provide migration-off and round-based schedule switches for controlled comparisons.
 
 ## Roles
 
@@ -27,7 +27,7 @@ Only direction generation is tool-free. A worker never returns code in a message
 - Instantiate only the matching template in `src/prismcore/prompts/` and append the isolation instruction to every agent prompt. Keep task text stable.
 - No artifact is inlined in a prompt. Each one is a file in the workspace, so neither prompt size nor a history window limits what a track can see.
 - No per-round coordinator, critic, reflection, rewrite or summarization call. Derive context and bookkeeping in code. An agent invocation may contain many provider turns. Count every turn, tool context and billable retry in the usage ledger.
-- No automatic paid retries. Charge usage even on failure.
+- Retry only a transient provider failure, with backoff, until the configured outage. Charge usage even on failure. A call refused before generating a response costs nothing.
 
 ## Validation
 
@@ -35,7 +35,7 @@ Check structure only. Never reject on length, line count or wording.
 
 | Role | Required | Otherwise |
 |---|---|---|
-| root, group | Exactly K directions, distinct, each with three nonempty text fields and nothing else | Stop with `invalid_direction` |
+| root, group | Exactly K directions, distinct, each with three nonempty text fields and nothing else | Unusable output stops with `invalid_direction`. An infrastructure failure does not. |
 | receiver | One row per slot, each with a known slot and action, at most one combine, a nonempty note on the combine | Apply nothing and record a protocol error with the reason |
 | worker | A readable artifact file within the task's size limit | Record a failed attempt whose summary is the exact reason |
 
@@ -43,7 +43,7 @@ A worker's summary and change are normalized, never required. The runtime owns a
 
 ## Provider contract
 
-Build a deterministic scripted provider plus a noninteractive Codex CLI adapter. Both write the request's files into a fresh directory and collect the artifact afterwards. Validate supported flags and event fields against the installed CLI before live use. Never use a development session as a worker.
+Build a deterministic scripted provider plus a noninteractive Codex CLI adapter. Both write the request's files into the call's directory and collect the artifact afterwards. A retry or a resume reuses that directory. Validate supported flags and event fields against the installed CLI before live use. Never use a development session as a worker.
 
 Codex runs each role in one of two ways.
 

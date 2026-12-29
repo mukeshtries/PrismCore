@@ -72,6 +72,10 @@ class Handler(BaseHTTPRequestHandler):
             server.authorized += bool(self.headers.get("Authorization"))
         if self.path != "/v1/responses" or self.headers.get("Authorization"):
             return self.send_error(400, "stand-in server")
+        refused = server.refuse(payload) if server.refuse else None
+        if refused:
+            status, message = refused
+            return self.send_error(status, message)
         items = server.respond(payload)
         usage = {
             "input_tokens": 100,
@@ -93,10 +97,13 @@ class Handler(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def serve(respond, silent=False):
-    """Serve on a free loopback port. `silent` leaves usage out of every response."""
+def serve(respond, silent=False, refuse=None):
+    """Serve on a free loopback port. `silent` leaves usage out of every response.
+
+    `refuse(payload)` may return `(status, message)` to reject the request before any generation.
+    """
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    server.respond, server.silent = respond, silent
+    server.respond, server.silent, server.refuse = respond, silent, refuse
     server.requests, server.authorized, server.lock = [], 0, threading.Lock()
     thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
     thread.start()

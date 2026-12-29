@@ -1,6 +1,6 @@
 # Runtime and task contract
 
-Follows Polyphonic Agents (arXiv 2612.30761), Appendix A.2, A.4 and A.7. Where this file and the paper disagree, the paper wins.
+Follows Polyphonic Agents (arXiv 2612.30761), Appendix A.2, A.4, A.6 and A.7. Where this file and the paper disagree, the paper wins. Composition (A.6) means the orchestration method relies only on the A.2 protocol: it reads the log and acts through operations, and a search method is restarted from that log.
 
 ## Task
 
@@ -26,7 +26,9 @@ The task defines its evaluator: the entry command of a trusted driver, the evalu
 
 An assignment names an idle owned track, initial or evaluated parent, optional references, instruction and an optional token allowance. Its settings come from recorded configuration. Runtime operations include start, stop, wait and record message. Enforce ownership. Log allowed and refused operations with the triggering wake. Deliver changes at assignment boundaries. Record evaluation events and an assignment stop with reason and best export.
 
-Every model call is a request with a role, actor, round, prompt, files keyed by relative path, the artifact path to collect and whether it is an agent call. The state machine builds requests deterministically from the log. A provider only writes the files into a fresh private directory, runs the call and collects the artifact. It never holds a run or evaluator handle.
+Every model call is a request with a role, actor, round, prompt, files keyed by relative path, the artifact path to collect and whether it is an agent call. The state machine builds requests deterministically from the log. A provider writes the files into the call's directory in the run, runs the call and collects the artifact. It never holds a run or evaluator handle. That directory stays until the call settles.
+
+Classify every provider failure as transient, usage or rate limit, authentication, unusable model output, or interrupted. Only unusable model output is a failed attempt. A transient, limit, authentication or interrupted failure does not advance the round, enter the track's history, or consume a pending combination or migration batch. The same holds for root and group calls. Retry a transient failure with backoff. On a usage limit, an authentication failure, or transient failures lasting longer than the configured outage, pause the run so it can be resumed. Do not keep calling a failing provider.
 
 Use one append-only ordered log per run. Store artifacts, prompts, workspace files, replies and feedback by content digest. Each call's start event records its prompt digest and its file manifest as a map from path to blob digest. Each reply records its tool events. Derive state from the log. Projection tables and checkpoints are disposable. Preserve random seeds and decision order.
 
@@ -37,7 +39,8 @@ Use one append-only ordered log per run. Store artifacts, prompts, workspace fil
 - The reservation and the maximum response are required settings. A live run states both. A scripted run takes the scripted provider's values.
 - Serialize admission and accounting across concurrent calls. Track in-flight reservations separately and reconcile on completion. Move migration clocks by charged usage, including estimates, never reservations. A soft limit blocks new assignments and wakes, allowing in-flight work to finish. A hard limit interrupts active agents when reached. An interrupted worker's artifact file is still its export. Record any overrun due to usage reporting latency.
 - An agent call is limited only by the remaining wall time unless `call_timeout` is set.
-- The evaluation server atomically rejects new uncached work when its limit is spent. Let admitted evaluations settle. An assignment token allowance is optional and off by default. When set, check it after each proposal's evaluation response.
+- The evaluation limit is optional and off by default. When set, count evaluations per instance. The evaluation server atomically rejects new uncached work when its limit is spent. Let admitted evaluations settle. An assignment token allowance is optional and off by default. When set, check it after each proposal's evaluation response.
+- Record the real elapsed time of every call, including one that is interrupted, so an interrupted call is never charged zero tokens.
 
 ## Isolation
 
@@ -50,7 +53,7 @@ Isolation combines private directories, one standard instruction and an observat
 
 ## Lifecycle
 
-Pause or stop interrupts active agents after the configured grace. Interrupting an agent also stops every command it started. Let outstanding evaluations settle and log assignment ends. Resume by validating identity and reconciling pending evaluation IDs with the evaluator journal before continuing. Avoid duplicate charges, lost decisions or repeated direction generation. Refuse environment or search-method changes. Other identity differences need explicit recorded approval, including runtime, model, effort and coordination changes.
+Pause or stop interrupts active agents after the configured grace. The grace has no fixed value in the engine. Interrupting an agent also stops every command it started. Let outstanding evaluations settle. After a pause or a crash, resume restarts the same assignment: the same round, parent, combination or migration batch, and the partly edited workspace. A half-finished file is not scored as that round's attempt. Only when the run is ending for good, such as a hard limit, is the partial file scored as the export. Resume by validating identity and reconciling pending evaluation IDs with the evaluator journal before continuing. Avoid duplicate charges, lost decisions or repeated direction generation. Refuse environment or search-method changes. Other identity differences need explicit recorded approval, including runtime, model, effort and coordination changes. A live run requires an explicit task and never falls back to the demo task.
 
 Fork only at a clean boundary with no running assignment or incomplete wake. Retain the prefix and search methods, separately report inherited usage, and start a fresh budget. Allow alternate coordination settings. The parent stays unchanged.
 

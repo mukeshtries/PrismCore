@@ -7,7 +7,7 @@ from pathlib import Path
 from statistics import median
 
 from ..serialization import digest, encode, parse
-from .base import Reply, collect, materialize
+from .base import Reply, collect, prepare
 
 FAMILIES = (
     "coordinate descent",
@@ -35,14 +35,19 @@ class Scripted:
         self.seed = seed
         self.script = script
 
-    def call(self, request, cancel):
+    def call(self, request, cancel, root=None):
         if cancel.is_set():
-            return Reply(refused=True, error="cancelled")
+            return Reply(refused=True, error="cancelled", fault="interrupted")
         if not request.agent:
             reply = self.script(request, None, cancel) if self.script else None
-            return reply or Reply(self.split(request.prompt), [dict(input=50, output=50)])
-        with tempfile.TemporaryDirectory() as tmp:
-            work = materialize(request, Path(tmp).resolve() / "work")
+            reply = reply or Reply(self.split(request.prompt), [dict(input=50, output=50)])
+            if reply.error and not reply.fault:
+                reply.fault = "interrupted" if reply.error == "interrupted" or reply.refused else "output"
+            return reply
+        owned = root is None
+        tmp = tempfile.TemporaryDirectory() if owned else None
+        try:
+            work = prepare(request, Path(tmp.name).resolve() / "work" if owned else Path(root) / "work")
             reply = self.script(request, work, cancel) if self.script else None
             if reply is None and request.role == "receiver":
                 reply = Reply(self.receive(request.prompt, work), [dict(input=10, output=10)])
@@ -52,7 +57,12 @@ class Scripted:
             reply.workspace = reply.workspace or str(work)
             if request.artifact:
                 reply.artifact, reply.artifact_error = collect(request, work)
+            if reply.error and not reply.fault:
+                reply.fault = "interrupted" if reply.error == "interrupted" or reply.refused else "output"
             return reply
+        finally:
+            if tmp:
+                tmp.cleanup()
 
     @staticmethod
     def split(prompt):

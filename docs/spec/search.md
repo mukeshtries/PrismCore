@@ -63,16 +63,20 @@ The paper is silent on these. Each takes the simplest option.
 | Summary and change | Whitespace is collapsed to one line. A missing or non-text value becomes empty. Length is never limited. |
 | Unreadable artifact | A missing, non-regular, non-UTF-8 or oversized artifact file is a failed attempt whose summary states the exact reason. The size limit is the task's. |
 | Provider failure with an edited artifact | Evaluate it. A failed call that left the artifact unchanged is a failed attempt and costs no evaluation. |
-| Interrupted worker | Whatever the artifact file holds when the process stops is its export. This also holds for a worker interrupted by a hard limit. |
+| Provider failure classes | The adapter reads the CLI diagnostic. Authentication is 401, 403, unauthorized or an unavailable login. A usage or rate limit is 429, quota, rate limit or usage limit. Transient is a timeout, connection failure, 5xx or any other turn failure. Unusable output is a finished turn whose message is missing or not the required structure. |
+| Infrastructure failure | Charge the call, keep the assignment, and do not record an attempt or a decision. A transient failure is retried in the same workspace. |
+| Retry backoff | Wait `backoff` seconds, then twice that, and so on, without waiting past the remaining outage. `backoff` and `outage` are required on a live run. A scripted run takes the scripted provider's values. |
+| Interrupted assignment | Pause, crash, and an infrastructure pause keep the workspace and restart the same assignment. A hard limit, a spent wall clock, or another final stop scores a readable partial artifact as the export. |
+| Call workspace | `calls/<call>/work` in the run directory, with the CLI home beside it. Removed when the call settles. |
 | Stopping an agent | Kill the CLI's process group and the group of every process it started, read from the process table while the CLI is stopped. A process that left its group and lost its parent is not found. |
-| Export grace | `grace` seconds before active agents are interrupted on pause, default 0. |
+| Export grace | `grace` seconds before active agents are interrupted on pause, default 0. The engine reads the configured value and has none of its own. |
 | Concurrent agent calls | One per track unless `parallel` is set. |
 | Concurrent evaluations | `evaluation_parallel`, default 1, separate from agent calls. |
 | Core pinning | The last `evaluation_parallel` cores are reserved for evaluations and the run's own process, with the agents it starts, is kept on the rest. This needs a CPU affinity interface and at least one core left over. Otherwise nothing is pinned and the manifest and report say why. |
 | Finite bound | Evaluations alone do not bound a run, because a cached evaluation is free and a track that repeats itself would never stop. |
 | Estimator threshold | `min_samples`, default 3, recorded with every charge. |
 | Zero usage | The Codex CLI prints zero counts when its provider sent none. A turn that counts no input tokens is treated as missing usage. |
-| Scripted runs | The scripted provider spends nothing, so a scripted run of any profile takes that provider's accounting values: a 256-token reservation, a 128-token maximum response and one second of export grace. The offline demo adds three rounds, 10,000 tokens, 10,000 evaluations and dispatch-order commits. A live run has none of these. |
+| Scripted runs | The scripted provider spends nothing, so a scripted run of any profile takes that provider's accounting values: a 256-token reservation, a 128-token maximum response, one second of export grace, a 0.05 second backoff and a 2 second outage. The offline demo adds three rounds, 10,000 tokens, 10,000 evaluations and dispatch-order commits. A live run has none of these. |
 | Scripted order | Only the offline demo commits in dispatch order, to stay reproducible. `--dispatch-order` is refused for a live run. |
 | Trusted driver | The driver runs unsandboxed and without a time limit of its own. It is part of the task and as trusted as the task. The task's limits apply to the candidate's child process. |
 | Codex settings beyond the paper's | `--ignore-rules`, `project_doc_max_bytes=0` and `skills.bundled.enabled=false` keep repository instructions and bundled skills out of agent prompts. Image viewing and the sleep tool are off. |

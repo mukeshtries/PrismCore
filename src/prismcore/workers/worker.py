@@ -124,5 +124,5 @@ class Worker:
         parent, ref, note = select(track)
         return self.context.worker(track, parent, ref, note), parent, ref, note
 
-    def generate(self, provider, request, cancel):
-        return provider.call(request, cancel)
+    def generate(self, provider, request, cancel, root=None):
+        return provider.call(request, cancel, root)

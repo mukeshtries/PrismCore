@@ -29,6 +29,37 @@ class Reply:
     refused: bool = False
     diagnostic: str = ""
     duration: float = 1.0
+    # Empty on success. Otherwise transient, limit, auth, output or interrupted.
+    fault: str = ""
+    # Set by the run when a final stop scores a partial artifact.
+    export: bool = False
+
+
+INFRA = ("transient", "limit", "auth", "interrupted")
+
+
+def fault_of(reply):
+    """The failure class of a reply. Providers set it; older replies are inferred from the error."""
+    if reply.fault:
+        return reply.fault
+    if reply.refused or reply.error in ("interrupted", "cancelled"):
+        return "interrupted"
+    if reply.error:
+        return "output"
+    return ""
+
+
+def prepare(request, work):
+    """Write the request's files unless this workspace already holds them.
+
+    The CLI home setup may create empty helper directories first. Those do not mean the call
+    has started editing, so a retry or a resume keeps a partly edited file and a first call
+    still receives the request.
+    """
+    work = Path(work)
+    if work.is_dir() and any((work / name).exists() for name in request.files):
+        return work
+    return materialize(request, work)
 
 
 def materialize(request, root):

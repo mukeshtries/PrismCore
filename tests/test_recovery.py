@@ -7,6 +7,7 @@ from pathlib import Path
 
 from prismcore.evaluation.scoring import Scorer
 from prismcore.evaluation.task import demo
+from prismcore.providers.base import Reply
 from prismcore.providers.scripted import Scripted
 from prismcore.runtime.engine import Run, audit, fork, pause
 from prismcore.storage import Store
@@ -226,3 +227,63 @@ class Recovery(unittest.TestCase):
         with self.assertRaises(ValueError):
             fork(self.path, self.path / "child")
         self.assertFalse((self.path / "child").exists())
+
+    def test_failed_first_direction_does_not_end_the_run(self):
+        seen = {"root": 0}
+
+        def once(req, work, cancel):
+            if req.role == "root":
+                seen["root"] += 1
+                if seen["root"] == 1:
+                    return Reply(error="turn failed", fault="transient", refused=True, duration=0.01)
+            return script(req, work, cancel)
+
+        cfg = offline(k=2, depth=1, rounds=1, schedule="off")
+        report = Run(self.path, cfg, demo(), Scripted(script=once)).execute()
+        self.assertNotEqual(report["stop"], "invalid_direction")
+        self.assertEqual(report["stop"], "rounds")
+        self.assertEqual(report["calls"]["root"], 2)
+        self.assertEqual(report["calls"]["worker"], 2)
+        self.assertEqual(audit(self.path), report)
+
+    def test_usage_limit_pauses_after_the_first_refusal(self):
+        workers = {"n": 0}
+
+        def limited(req, work, cancel):
+            if req.role == "worker":
+                workers["n"] += 1
+                return Reply(error="usage limit", fault="limit", refused=True, duration=0.01)
+            return script(req, work, cancel)
+
+        cfg = offline(k=2, depth=1, rounds=2, schedule="off", parallel=1)
+        report = Run(self.path, cfg, demo(), Scripted(script=limited)).execute()
+        self.assertEqual(report["stop"], "paused")
+        self.assertEqual(workers["n"], 1)
+        self.assertEqual(report["calls"]["worker"], 1)
+        self.assertEqual(report["trace"], [])
+        self.assertEqual(audit(self.path)["stop"], "paused")
+
+    def test_outage_pauses_without_wasting_rounds_or_losing_exchange(self):
+        fail = {"on": False}
+
+        def flaky(req, work, cancel):
+            if fail["on"] and req.role in ("worker", "receiver"):
+                return Reply(error="turn failed", fault="transient", refused=True, duration=0.01)
+            return script(req, work, cancel)
+
+        cfg = offline(k=2, depth=1, rounds=3, schedule="rounds", levels={1: [1]}, outage=0.3, backoff=0.05)
+        first = Run(
+            self.path, cfg, demo(), Scripted(script=flaky), pause_when=lambda s: len(s.trace) >= 2
+        ).execute()
+        self.assertEqual(first["stop"], "paused")
+        fail["on"] = True
+        paused = Run.resume(self.path, provider=Scripted(script=flaky)).execute()
+        self.assertEqual(paused["stop"], "paused")
+        self.assertEqual(paused["calls"]["worker"], first["calls"]["worker"])
+        self.assertEqual([row["id"] for row in paused["trace"]], [row["id"] for row in first["trace"]])
+        fail["on"] = False
+        after = Run.resume(self.path, provider=Scripted(script=flaky)).execute()
+        self.assertEqual(after["stop"], "rounds")
+        self.assertTrue(after["decisions"])
+        self.assertTrue(any(row["reference"] for row in after["trace"]))
+        self.assertEqual(audit(self.path), after)

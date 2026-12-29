@@ -6,7 +6,7 @@ import sys
 import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from copy import deepcopy
 from dataclasses import asdict
 from importlib.resources import files
@@ -16,7 +16,7 @@ from ..config import Config
 from ..evaluation.evaluator import Evaluator, dedicated, journal
 from ..evaluation.scoring import Scorer
 from ..orchestration.planning import preview
-from ..providers.base import Reply
+from ..providers.base import INFRA, Reply, fault_of
 from ..providers.scripted import Scripted
 from ..serialization import digest, encode, parse
 from ..storage import Store
@@ -102,6 +102,8 @@ def replay(store, *, incomplete=False, worker=None, approve=None):
             raise ValueError("unrelated evaluator journal entry")
     elif outstanding or state.active or state.pending or not state.stop:
         raise ValueError("incomplete wake or inconsistent evaluation ledger")
+    elif state.held and state.stop != "paused":
+        raise ValueError("incomplete wake or inconsistent evaluation ledger")
     if state.tampered:
         raise ValueError("the evaluator changed during the run")
     if state.runtime != runtime and not (incomplete and state.stop == "paused" and approve):
@@ -140,7 +142,7 @@ def fork(path, destination, **changes):
         raise ValueError("fork must be outside the parent")
     with parent.lock(shared=True):
         state = replay(parent)
-        if any(t.busy or t.pair for t in state.tracks.values()):
+        if state.held or any(t.busy or t.pair for t in state.tracks.values()):
             raise ValueError("unconsumed assignment or pairing")
         cfg = Config(**(state.cfg.record() | changes))
         args = dict(config=cfg.record(), approval="fork", fork=True)
@@ -202,6 +204,11 @@ class Run:
         self.jobs = {}
         self.finished = queue.SimpleQueue()
         self.state = None
+        self.outage_from = None
+        self.attempts = {}
+        self.final_stop = False
+        self.recovering = False
+        self.stopped = set()
 
     @classmethod
     def resume(cls, path, *, config=None, task=None, **kwargs):
@@ -225,6 +232,7 @@ class Run:
             wake = next((k for k, (r, *_) in self.state.active.items() if r.actor == actor), None)
             result = self.event("operation", actor=actor, op=op, target=target, message=message, wake=wake)
             if result["allowed"] and op == "stop":
+                self.stopped.add(wake)
                 self.cancellations[wake].set()
             return result["allowed"]
 
@@ -284,12 +292,10 @@ class Run:
             self.state.budget.elapsed = self.elapsed()
         if self.paused and self.pause_time is None:
             self.pause_time = now
-        if (
-            spent
-            or (self.cfg.hard and self.state.budget.stop)
-            or self.state.error == "evaluator"
-            or (self.pause_time is not None and now - self.pause_time >= self.cfg.grace)
-        ):
+        ending = spent or (self.cfg.hard and self.state.budget.stop) or self.state.error == "evaluator"
+        pausing = self.pause_time is not None and now - self.pause_time >= self.cfg.grace
+        if ending or pausing:
+            self.final_stop = bool(ending)
             for cancel in self.cancellations.values():
                 cancel.set()
         if self.cfg.call_timeout is not None:
@@ -297,18 +303,21 @@ class Run:
                 if now - self.started[key] >= self.cfg.call_timeout:
                     cancel.set()
 
-    def call(self, request, cancel):
+    def home(self, call):
+        return self.store.path / "calls" / call
+
+    def call(self, request, cancel, root):
         try:
             request = deepcopy(request)
             result = (
-                self.state.worker.generate(self.provider, request, cancel)
+                self.state.worker.generate(self.provider, request, cancel, root)
                 if request.role == "worker"
-                else self.provider.call(request, cancel)
+                else self.provider.call(request, cancel, root)
             )
             encode(asdict(result))
             return result
         except Exception as exc:
-            return Reply(error="provider failure", diagnostic=str(exc))
+            return Reply(error="provider failure", diagnostic=str(exc), fault="transient")
 
     def submit(self, eid, artifact, split="training", repeat=None):
         self.watch(self.evaluator.submit(eid, artifact, split, repeat=repeat), ("settle", eid))
@@ -323,10 +332,60 @@ class Run:
         self.event("settle", eid=eid, entry=digest(self.evaluator.results[eid]))
 
     def receive(self, call, reply):
+        reply.fault = fault_of(reply)
+        if call in self.stopped:
+            # A local assignment stop ends this attempt. It is not an infrastructure failure.
+            reply.fault = "output"
+            self.stopped.discard(call)
+        elif self.final_stop and reply.fault in INFRA:
+            reply.export = True
         effect = self.event("reply", call=call, response=asdict(reply), elapsed=self.elapsed(reply.duration))
         if effect.get("evaluation"):
             eid = effect["evaluation"]
             self.submit(eid, self.state.pending[eid][0])
+        if effect.get("held"):
+            self.hold(call, reply)
+        else:
+            self.outage_from = None
+            self.attempts.pop(call, None)
+            if not effect.get("evaluation"):
+                shutil.rmtree(self.home(call), ignore_errors=True)
+
+    def hold(self, call, reply):
+        fault = reply.fault or "interrupted"
+        if fault in ("limit", "auth"):
+            self.paused = True
+            for cancel in self.cancellations.values():
+                cancel.set()
+            return
+        if fault == "transient":
+            now = time.monotonic()
+            if self.outage_from is None:
+                self.outage_from = now
+            remaining = self.cfg.outage - (now - self.outage_from)
+            if remaining <= 0:
+                self.paused = True
+                for cancel in self.cancellations.values():
+                    cancel.set()
+                return
+            attempt = self.attempts.get(call, 0)
+            self.attempts[call] = attempt + 1
+            delay = min(self.cfg.backoff * (2**attempt), remaining)
+            self.watch(self.retry(delay), ("retry", call))
+            return
+        # Pause, timeout, or crash. Resume restarts the same assignment.
+        if not self.recovering:
+            self.paused = True
+
+    def retry(self, delay):
+        done = Future()
+
+        def run():
+            time.sleep(max(delay, 0))
+            done.set_result(None)
+
+        threading.Thread(target=run, daemon=True).start()
+        return done
 
     def dispatch(self, pool):
         s = self.state
@@ -337,19 +396,24 @@ class Run:
             return
         for role, actor in s.ready():
             # Agent calls have their own limit. Evaluations in flight never hold a track back.
-            if len(s.active) >= self.agents or self.paused:
+            if len(s.active) + len(s.held) >= self.agents or self.paused:
                 break
             key = s.budget.calls + len(s.active) + 1
             key = f"{s.segment}-{key}"
             if not s.budget.can_admit(key):
                 break
-            effect = self.event("start", call=key, role=role, actor=actor)
+            effect = self.event("start", call=key, role=role, actor=actor, began=time.time())
             if effect["status"] != "started":
                 break
             request = s.active[key][0]
-            self.cancellations[key] = threading.Event()
-            self.started[key] = time.monotonic()
-            self.watch(pool.submit(self.call, request, self.cancellations[key]), ("reply", key))
+            self.launch(pool, key, request)
+
+    def launch(self, pool, key, request):
+        self.cancellations[key] = threading.Event()
+        self.started[key] = time.monotonic()
+        root = self.home(key)
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.watch(pool.submit(self.call, request, self.cancellations[key], root), ("reply", key))
 
     def drain_one(self):
         if self.cfg.ordered:
@@ -365,17 +429,35 @@ class Run:
         result = future.result()
         if op == "reply":
             self.receive(key, result)
-            self.cancellations.pop(key)
-            self.started.pop(key)
+            self.cancellations.pop(key, None)
+            self.started.pop(key, None)
+        elif op == "retry":
+            held = self.state.held.get(key)
+            ready = key in self.state.budget.active or self.state.budget.admit(key)
+            if held and not self.paused and ready:
+                self.launch(self._pool, key, held[0])
         else:
             self.settle(key)
+            if key.startswith("proposal-"):
+                shutil.rmtree(self.home(key.removeprefix("proposal-")), ignore_errors=True)
 
     def recover(self):
         s = self.state
         for eid, (artifact, *_) in list(s.pending.items()):
             self.submit(eid, artifact)
-        for call in list(s.active):
-            self.receive(call, Reply(error="interrupted", duration=0))
+        began = {
+            row["args"]["call"]: row["args"].get("began") or row["effect"].get("began")
+            for op, row in self.store.read()
+            if op == "start"
+        }
+        self.recovering = True
+        try:
+            for call in list(s.active):
+                started = began.get(call)
+                duration = max(time.time() - started, 0) if started else 0
+                self.receive(call, Reply(error="interrupted", fault="interrupted", duration=duration))
+        finally:
+            self.recovering = False
         if not s.tracks and "initial" in self.evaluator.claims:
             self.submit("initial", self.task.initial)
 
@@ -419,11 +501,23 @@ class Run:
             ) as ev:
                 self.evaluator = ev
                 with ThreadPoolExecutor(self.agents) as pool:
+                    self._pool = pool
                     self.recover()
                     while True:
                         self.poll()
                         self.dispatch(pool)
+                        self.restart(pool)
                         if not self.jobs:
                             break
                         self.drain_one()
                 return self.finish()
+
+    def restart(self, pool):
+        if self.paused or self.state.error:
+            return
+        for call, assignment in list(self.state.held.items()):
+            if call in self.cancellations or any(job[1] == call for job in self.jobs.values()):
+                continue
+            if call not in self.state.budget.active and not self.state.budget.admit(call):
+                break
+            self.launch(pool, call, assignment[0])

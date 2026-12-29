@@ -42,8 +42,10 @@ class Cli(unittest.TestCase):
         self.cli("run", self.path, "--profile", "lean", status=2)
         # Rounds are unbounded by default, so a run needs a budget that ends it.
         self.assertIn("at least one finite bound", self.cli("run", self.path, "--profile", "solo", status=2))
-        # A live run has no fallback for its reservation or maximum response.
+        # A live run never falls back to the demo task, and it has no fallback for its own limits.
         live = ("run", self.path, "--live", "--profile", "solo", "--model", "test", "--tokens", "3000")
+        self.assertIn("explicit task", self.cli(*live, status=2))
+        live += ("--task", str(EXAMPLES / "task.json"), "--backoff", "1", "--outage", "2")
         self.assertIn("reserve must be set", self.cli(*live, status=2))
         self.assertIn("max_response must be set", self.cli(*live, "--reserve", "500", status=2))
         self.assertFalse(self.path.exists())
@@ -103,6 +105,10 @@ class Cli(unittest.TestCase):
             "4",
             "--max-response",
             "4",
+            "--backoff",
+            "1",
+            "--outage",
+            "2",
             "--measured",
             self.path,
         )

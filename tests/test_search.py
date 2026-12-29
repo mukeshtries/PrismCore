@@ -206,13 +206,24 @@ class Protocol(unittest.TestCase):
             ("solo", {"tokens": 100, "live": True, "model": "m", "reserve": 9}, "max_response must be set"),
             (
                 "solo",
-                {"tokens": 100, "live": True, "model": "m", "reserve": 9, "max_response": 9, "ordered": True},
+                {
+                    "tokens": 100,
+                    "live": True,
+                    "model": "m",
+                    "reserve": 9,
+                    "max_response": 9,
+                    "backoff": 1,
+                    "outage": 2,
+                    "ordered": True,
+                },
                 "scripted runs",
             ),
         ):
             with self.assertRaisesRegex(ValueError, reason):
                 Config.profile(name, **kwargs)
-        live = Config.profile("solo", tokens=100, live=True, model="m", reserve=9, max_response=9)
+        live = Config.profile(
+            "solo", tokens=100, live=True, model="m", reserve=9, max_response=9, backoff=1, outage=2
+        )
         self.assertEqual((live.grace, live.record()["wall"]), (0, None))
 
     def test_preview_without_a_round_count(self):

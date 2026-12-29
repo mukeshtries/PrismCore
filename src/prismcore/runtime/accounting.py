@@ -99,7 +99,7 @@ class Budget:
                         if known or inp is not None or out is not None
                         else (max((n for n, _ in samples), default=self.cfg.reserve))
                     )
-                    if len(samples) >= self.cfg.min_samples:
+                    if len(samples) >= self.cfg.min_samples and duration > 0:
                         rate = max(n / seconds for n, seconds in samples)
                         estimate = max(known, min(estimate, ceil(2 * rate * duration)))
                     estimated += estimate

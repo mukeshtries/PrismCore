@@ -7,7 +7,7 @@ from math import inf, isfinite
 BOUNDS = ("rounds", "tokens", "wall", "evaluations")
 DAY = 86400  # The reference setting caps a run at 24 hours (paper, Appendix D).
 # Scripted runs spend nothing, so they carry their own accounting values. A live run states its own.
-SCRIPTED = dict(reserve=256, max_response=128, grace=1)
+SCRIPTED = dict(reserve=256, max_response=128, grace=1, backoff=0.05, outage=2)
 # The offline demo is small, and says so here. No other profile has a budget or a round count.
 DEMO = dict(rounds=3, tokens=10_000, evaluations=10_000, ordered=True)
 
@@ -40,6 +40,8 @@ class Config:
     assignment_tokens: int | None = None
     call_timeout: float | None = None
     grace: float = 0
+    backoff: float | None = None
+    outage: float | None = None
     hard: bool = False
     ordered: bool = False
     profile_name: str = "offline"
@@ -63,6 +65,9 @@ class Config:
                 raise ValueError(f"{name} must be set to a positive integer")
         if self.call_timeout is not None and not positive(self.call_timeout, integer=False):
             raise ValueError("call_timeout must be positive or unset")
+        for name in ("backoff", "outage"):
+            if not positive(getattr(self, name), integer=False):
+                raise ValueError(f"{name} must be set to a positive number of seconds")
         if type(self.grace) not in (int, float) or not isfinite(self.grace) or self.grace < 0:
             raise ValueError("grace must be a nonnegative number of seconds")
         for name in ("depth", "seed"):

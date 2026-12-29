@@ -342,7 +342,9 @@ class Adapter(unittest.TestCase):
         self.assertFalse(Codex("model", "high").simulated)
 
     def test_chatgpt_only(self):
-        cfg = Config.profile("solo", live=True, model="example", tokens=100, reserve=9, max_response=9)
+        cfg = Config.profile(
+            "solo", live=True, model="example", tokens=100, reserve=9, max_response=9, backoff=1, outage=2
+        )
         with patch.dict(os.environ, {}, clear=True):
             provider = backend(cfg, demo())
             self.assertIsInstance(provider, Codex)
@@ -677,6 +679,21 @@ class Kernel(unittest.TestCase):
             self.assertEqual(report, audit(Path(tmp) / "run"))
 
 
+class Infrastructure(unittest.TestCase):
+    def test_prepare_keeps_a_partial_edit(self):
+        from prismcore.providers.base import Request, prepare
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        work = Path(tmp.name)
+        (work / ".tmp").mkdir()
+        request = Request("worker", "solo", 1, "p", {"candidate.json": "[0,0,0]"}, "candidate.json", True)
+        prepare(request, work)
+        (work / "candidate.json").write_text("[1,0,0]")
+        prepare(request, work)
+        self.assertEqual((work / "candidate.json").read_text(), "[1,0,0]")
+
+
 def installed_codex():
     import shutil
 
@@ -788,3 +805,110 @@ class RealCli(unittest.TestCase):
             (usage["tokens"], usage["estimated"], usage["simulated"]), (cfg.reserve, cfg.reserve, 0)
         )
         self.assertEqual(report, audit(self.root / "run"))
+
+    def prompt_text(self, payload):
+        chunks = []
+        for item in payload.get("input", []):
+            if item.get("type") == "message":
+                content = item.get("content")
+                if isinstance(content, str):
+                    chunks.append(content)
+                elif isinstance(content, list):
+                    chunks.extend(part.get("text", "") for part in content if isinstance(part, dict))
+        return "\n".join(chunks)
+
+    def respond_demo(self, payload):
+        if responses.role(payload) == "directions":
+            rows = [
+                dict(representation=f"array {n}", construction="build", improvement="search") for n in (1, 2)
+            ]
+            return [responses.message({"directions": rows})]
+        if responses.role(payload) == "decisions":
+            prompt = self.prompt_text(payload)
+            listed = prompt.split("Slots: ", 1)[1].splitlines()[0].split(", ")
+            rows = [
+                dict(
+                    slot=slot,
+                    action="combine" if i == 0 else "ignore",
+                    reason="fit",
+                    note="use the other coordinate" if i == 0 else None,
+                )
+                for i, slot in enumerate(listed)
+            ]
+            return [responses.message({"decisions": rows})]
+        step = responses.step(payload)
+        if step == 0:
+            return [
+                responses.patch(
+                    1,
+                    "*** Begin Patch\n*** Update File: candidate.json\n@@\n-[0,0,0]\n+[5,5,3]\n*** End Patch\n",
+                )
+            ]
+        return [responses.message({"summary": "moved", "change": "to the target"})]
+
+    def test_failed_first_direction_does_not_end_the_run(self):
+        seen = {"n": 0}
+
+        def refuse(payload):
+            if responses.role(payload) == "directions":
+                seen["n"] += 1
+                if seen["n"] == 1:
+                    return 500, "high demand"
+            return None
+
+        with responses.serve(self.respond_demo, refuse=refuse) as server:
+            cfg = offline(k=2, depth=1, rounds=1, schedule="off", model=MODEL, ordered=False)
+            report = Run(self.root / "run", cfg, demo(), self.provider(server)).execute()
+        self.assertNotEqual(report["stop"], "invalid_direction")
+        self.assertEqual(report["stop"], "rounds")
+        self.assertEqual(report["failed_attempts"], 0)
+        self.assertEqual(report, audit(self.root / "run"))
+
+    def test_usage_limit_pauses_after_the_first_refusal(self):
+        def refuse(payload):
+            if responses.role(payload) == "summary":
+                return 429, "Rate limit"
+            return None
+
+        with responses.serve(self.respond_demo, refuse=refuse) as server:
+            cfg = Config.profile("solo", rounds=2, model=MODEL, parallel=1)
+            report = Run(self.root / "run", cfg, demo(), self.provider(server)).execute()
+            worker_requests = [p for p in server.requests if responses.role(p) == "summary"]
+        self.assertEqual(report["stop"], "paused")
+        self.assertEqual(len(worker_requests), 1)
+        self.assertEqual(report["trace"], [])
+        self.assertEqual(audit(self.root / "run")["stop"], "paused")
+
+    def test_outage_pauses_and_resume_finishes(self):
+        mode = {"fail": False}
+
+        def refuse(payload):
+            if mode["fail"] and responses.role(payload) in ("summary", "decisions"):
+                return 500, "high demand"
+            return None
+
+        with responses.serve(self.respond_demo, refuse=refuse) as server:
+            cfg = offline(
+                k=2,
+                depth=1,
+                rounds=3,
+                schedule="rounds",
+                levels={1: [1]},
+                model=MODEL,
+                ordered=False,
+                outage=1,
+            )
+            path = self.root / "run"
+            first = Run(
+                path, cfg, demo(), self.provider(server), pause_when=lambda s: len(s.trace) >= 2
+            ).execute()
+            self.assertEqual(first["stop"], "paused")
+            mode["fail"] = True
+            paused = Run.resume(path, provider=self.provider(server)).execute()
+            self.assertEqual(paused["stop"], "paused")
+            self.assertEqual([row["id"] for row in paused["trace"]], [row["id"] for row in first["trace"]])
+            mode["fail"] = False
+            after = Run.resume(path, provider=self.provider(server)).execute()
+        self.assertEqual(after["stop"], "rounds")
+        self.assertTrue(after["decisions"])
+        self.assertEqual(audit(path), after)

@@ -52,7 +52,7 @@ def parser():
             cmd.add_argument("--levels", type=parse, help="JSON mapping from level to milestones")
             for key in ("parallel", "evaluation_parallel", "assignment_tokens"):
                 cmd.add_argument("--" + key.replace("_", "-"), type=int)
-            for key in ("call_timeout", "grace"):
+            for key in ("call_timeout", "grace", "backoff", "outage"):
                 cmd.add_argument("--" + key.replace("_", "-"), type=float, help="seconds")
         if name in ("run", "preview", "fork"):
             for key in ("rounds", "tokens", "wall", "evaluations", "reserve", "max_response", "min_samples"):
@@ -85,6 +85,8 @@ def configuration(options):
     name = settings.pop("profile", "offline")
     if settings.get("live") and ("tokens" not in settings or not settings.get("model")):
         raise ValueError("live use requires explicit profile, model and token budget")
+    if settings.get("live") and any(settings.get(name) is None for name in ("backoff", "outage")):
+        raise ValueError("live use requires backoff and outage")
     return Config.profile(name, **settings)
 
 
@@ -111,6 +113,8 @@ def execute(args):
     if command == "fork":
         return fork(path, options.pop("destination"), **options)
     task_path = options.pop("task", None)
+    if command == "run" and options.get("live") and task_path is None:
+        raise ValueError("live use requires an explicit task")
     if command == "resume":
         store = Store(path)
         approval = options.pop("approve", None)
@@ -135,6 +139,8 @@ def execute(args):
             else None
         )
         return preview(config, roles)
+    if config.live and task_path is None:
+        raise ValueError("live use requires an explicit task")
     task, scorer = task_spec(task_path)
     provider = backend(config, task)
     if config.live:
