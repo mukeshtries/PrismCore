@@ -1,4 +1,4 @@
-"""Run a trusted Python checker on inert text. No executable candidate interface."""
+"""Run a task's trusted driver. The driver scores candidates and runs them only through the launcher."""
 
 import hashlib
 import subprocess
@@ -8,109 +8,84 @@ from pathlib import Path
 
 from ..process import kill
 from ..serialization import digest, encode, parse
-from ..workers.protocol import fields
+from . import sandbox
 from .scoring import Result, checked, failure
-
-RUNNER = """
-import resource
-for name, limit in [('RLIMIT_CPU', 2), ('RLIMIT_FSIZE', 1048576), ('RLIMIT_NOFILE', 32)]:
-    resource.setrlimit(getattr(resource, name), (limit, limit))
-with open("checker.py", "rb") as source:
-    code = compile(source.read(), "checker.py", "exec")
-exec(code, {"__name__":"__main__", "__file__":"checker.py"})
-"""
-
-
-def sandbox(work):
-    executable = Path(sys.executable).resolve()
-    if sys.platform != "darwin" or not Path("/usr/bin/sandbox-exec").exists():
-        raise ValueError("external checkers require macOS sandbox-exec")
-    framework = Path(sys.base_prefix).resolve() / "Resources/Python.app/Contents/MacOS/Python"
-    if framework.exists():
-        executable = framework
-    roots = [
-        work,
-        Path(sys.base_prefix).resolve(),
-        executable.parent,
-        Path("/usr/lib"),
-        Path("/System/Library"),
-        Path("/private/var/db/timezone"),
-        Path("/opt/homebrew/opt"),
-    ]
-    reads = " ".join(f"(subpath {encode(str(p))})" for p in roots)
-    policy = f"""(version 1)
-    (deny default)
-    (allow process-exec (literal {encode(str(executable))}))
-    (allow sysctl-read)
-    (allow file-read-metadata)
-    (allow file-read* {reads} (literal "/") (literal "/dev/null") (literal "/dev/urandom"))
-    (allow file-write* (subpath {encode(str(work))}) (literal "/dev/null"))
-    (allow mach-lookup (global-name "com.apple.system.logger"))
-    """
-    return ["/usr/bin/sandbox-exec", "-p", policy, str(executable), "-I", "-S", "-B", "-c", RUNNER]
 
 
 class External:
-    def __init__(self, source, timeout=3):
-        self.source = Path(source).resolve()
-        self.code = self.source.read_bytes()
-        if not 0 < timeout <= 60 or len(self.code) > 65536:
-            raise ValueError("checker limit exceeded")
-        self.timeout = timeout
-        self.identity = digest([hashlib.sha256(self.code).hexdigest(), timeout, RUNNER])
-        sandbox(Path(tempfile.gettempdir()).resolve())
+    """The evaluator a task defines: entry command, files, toolchain paths and per-instance limits."""
+
+    def __init__(self, task, sources):
+        spec = task.evaluator
+        if spec is None or set(sources) != set(spec["files"]):
+            raise ValueError("the task's evaluator files are missing")
+        self.spec, self.name = spec, task.artifact
+        self.sources = {name: Path(path).resolve() for name, path in sources.items()}
+        self.files = {name: path.read_bytes() for name, path in self.sources.items()}
+        if {name: hashlib.sha256(data).hexdigest() for name, data in self.files.items()} != spec["files"]:
+            raise ValueError("the evaluator files differ from the task's recorded digests")
+        self.limits = spec.get("limits")
+        if self.limits and not sandbox.supported():
+            raise ValueError("candidate processes require macOS sandbox-exec")
+        launcher = Path(sandbox.__file__).resolve()
+        self.identity = digest([spec, hashlib.sha256(launcher.read_bytes()).hexdigest()])
+        self.launcher = None
+        if self.limits:
+            self.launcher = [sys.executable, str(launcher)]
+            for name in ("time", "cpu", "memory"):
+                self.launcher += [f"--{name}", str(self.limits[name])]
+            for path in spec.get("toolchain", []):
+                self.launcher += ["--read", path]
 
     def intact(self):
         try:
-            return self.source.read_bytes() == self.code
+            return all(path.read_bytes() == self.files[name] for name, path in self.sources.items())
         except OSError:
             return False
 
     def score(self, artifact, instances):
         count = len(instances)
         if not self.intact():
-            return failure("isolation", count, "checker changed")
+            return failure("tampered", count, "evaluator files changed")
         with tempfile.TemporaryDirectory() as tmp:
-            work = Path(tmp).resolve()
-            (work / "checker.py").write_bytes(self.code)
-            payload = encode(dict(artifact=artifact, instances=instances)).encode()
-            if len(payload) > 1048576:
-                return failure("infrastructure", count, "checker input too large")
+            home, work = Path(tmp).resolve() / "evaluator", Path(tmp).resolve() / "work"
+            work.mkdir()
+            for name, data in self.files.items():
+                (home / name).parent.mkdir(parents=True, exist_ok=True)
+                (home / name).write_bytes(data)
+            request = dict(
+                artifact=artifact,
+                name=self.name,
+                instances=instances,
+                limits=self.limits,
+                sandbox=self.launcher,
+                work=str(work),
+            )
             with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
                 with subprocess.Popen(
-                    sandbox(work),
-                    cwd=work,
+                    self.spec["entry"],
+                    cwd=home,
                     stdin=subprocess.PIPE,
                     stdout=stdout,
                     stderr=stderr,
-                    env={"HOME": tmp, "PATH": "/usr/bin"},
+                    env={"HOME": tmp, "PATH": "/usr/bin:/bin"},
                     start_new_session=True,
                 ) as proc:
-                    status = "ok"
-                    try:
-                        proc.communicate(payload, timeout=self.timeout)
-                    except subprocess.TimeoutExpired:
-                        kill(proc)
-                        proc.wait()
-                        status = "timeout"
-                    if kill(proc):
-                        status = "isolation"
+                    proc.communicate(encode(request).encode())
+                    leftover = kill(proc)
                 stderr.seek(0)
                 detail = stderr.read().decode(errors="replace")
-                if (
-                    not self.intact()
-                    or {x.name for x in work.iterdir()} != {"checker.py"}
-                    or (work / "checker.py").read_bytes() != self.code
-                ):
-                    return failure("isolation", count, "unexpected workspace or evaluator change")
-                if status != "ok":
-                    return failure(status, count, detail)
+                if leftover:
+                    detail += "\nleftover evaluator processes were stopped"
+                if not self.intact():
+                    return failure("tampered", count, "evaluator files changed")
                 if proc.returncode:
-                    return failure("crash", count, detail)
+                    return failure("infrastructure", count, detail)
                 stdout.seek(0)
                 try:
                     data = parse(stdout.read())
-                    fields(data, ["status", "score", "feedback"])
+                    if not isinstance(data, dict) or set(data) != {"status", "score", "feedback"}:
+                        raise ValueError
                     return checked(Result(**data, diagnostic=detail), count)
                 except (ValueError, TypeError, RecursionError):
                     return failure("invalid_output", count, detail)

@@ -1,0 +1,120 @@
+"""Helpers shared by the tests: scripted replies, workspace edits and small trusted drivers."""
+
+import hashlib
+import subprocess
+import sys
+from pathlib import Path
+
+from prismcore.config import Config
+from prismcore.evaluation import sandbox
+from prismcore.evaluation.external import External
+from prismcore.evaluation.task import Task
+from prismcore.providers.base import Reply
+from prismcore.serialization import parse
+
+PYTHON = str(Path(sys.executable).resolve())
+PREFIX = str(Path(sys.base_prefix).resolve())
+
+
+def offline(**settings):
+    """The demo profile: three rounds, a 10,000-token budget and dispatch-order commits."""
+    return Config.profile("offline", **settings)
+
+
+def reply(body=None, tokens=100, **fields):
+    # Every call reads a prompt, so a one-token reply is one input token.
+    return Reply(body, [dict(input=tokens - tokens // 2, output=tokens // 2)], **fields)
+
+
+def edit(request, work, code, change="update", tokens=100):
+    """What a worker does: leave the candidate in the artifact file and report in a short message."""
+    (work / request.artifact).write_text(code)
+    return reply(dict(summary="trial", change=change), tokens)
+
+
+def records(work):
+    """The offers of a receiver workspace, keyed by slot."""
+    return {
+        folder.name: parse((folder / "record.json").read_text()) for folder in (work / "offers").iterdir()
+    }
+
+
+def decisions(actions, note="use the other approach"):
+    return {
+        "decisions": [
+            dict(slot=key, action=value, reason="fit", note=note if value == "combine" else None)
+            for key, value in actions.items()
+        ]
+    }
+
+
+def ignore_all(work, tokens=100):
+    return reply(decisions(dict.fromkeys(records(work), "ignore")), tokens)
+
+
+def attempts(text):
+    return [parse(line) for line in text.splitlines()]
+
+
+def workspaces(store, role="worker"):
+    """Every recorded call of a role: its start effect with the prompt and files read back."""
+    rows = []
+    for op, row in store.read():
+        if op == "start" and row["effect"]["role"] == role:
+            effect = row["effect"]
+            files = {path: store.get(key) for path, key in effect["files"].items()}
+            rows.append(
+                dict(effect, call=row["args"]["call"], prompt=store.get(effect["prompt"]), files=files)
+            )
+    return rows
+
+
+def nested_sandbox():
+    """Whether this process may start a sandbox. It cannot from inside another one."""
+    if not sandbox.supported():
+        return False
+    probe = ["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)", "/usr/bin/true"]
+    return subprocess.run(probe, capture_output=True).returncode == 0
+
+
+def external(
+    root, code, training, *, limits=None, artifact="candidate.txt", initial="", metric="max", **fields
+):
+    """A task whose evaluator is the given driver source, written under root."""
+    root.mkdir(parents=True, exist_ok=True)
+    file = root / "driver.py"
+    file.write_text(code)
+    spec = dict(entry=[PYTHON, "driver.py"], files={"driver.py": hashlib.sha256(code.encode()).hexdigest()})
+    if limits:
+        spec.update(limits=limits, toolchain=[PREFIX])
+    task = Task("public", initial, metric, training, artifact=artifact, evaluator=spec, **fields)
+    return task, External(task, {"driver.py": file})
+
+
+# A FrontierCS-style rule: run the candidate once per instance, score a failed instance 0, take the mean.
+PER_INSTANCE = r"""
+import json, subprocess, sys
+from pathlib import Path
+
+request = json.load(sys.stdin)
+rows = []
+for n, instance in enumerate(request["instances"]):
+    child = Path(request["work"]) / f"child-{n}"
+    child.mkdir()
+    (child / request["name"]).write_text(request["artifact"])
+    (child / "instance.json").write_text(json.dumps(instance["input"]))
+    report = Path(request["work"]) / f"report-{n}.json"
+    command = [sys.executable, request["name"]]
+    launcher = [*request["sandbox"], "--root", str(child), "--report", str(report), "--", *command]
+    subprocess.run(launcher, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    outcome = json.loads(report.read_text())
+    status = outcome["status"]
+    if status == "ok":
+        try:
+            answer = json.loads((child / "answer.json").read_text())
+            status = "ok" if answer == instance["expected"] else "wrong_answer"
+        except (OSError, ValueError):
+            status = "invalid_output"
+    rows.append(dict(status=status, score=1 if status == "ok" else 0, feedback=outcome["memory_limit"]))
+print(json.dumps(dict(status="ok", score=sum(row["score"] for row in rows) / len(rows), feedback=rows)))
+"""

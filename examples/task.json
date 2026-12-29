@@ -1,9 +1,14 @@
 {
   "public": "Submit a JSON array of two integers in [-99,99]. Minimize mean squared distance to training targets using the per-coordinate errors.",
   "metric": "min",
+  "artifact": "candidate.json",
+  "artifact_bytes": 65536,
   "initial": "[0,0]",
   "training": [[4,7],[6,5],[5,6]],
   "heldout": [[5,7]],
   "repeats": 2,
-  "checker": "squared.py"
+  "evaluator": {
+    "entry": ["${PYTHON}", "squared.py"],
+    "files": {"squared.py": "squared.py"}
+  }
 }

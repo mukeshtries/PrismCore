@@ -1,61 +1,77 @@
 """Validated run configuration and named profiles."""
 
-from dataclasses import dataclass, field
-from math import isfinite
+from dataclasses import asdict, dataclass, field
+from math import inf, isfinite
+
+# Bounds that may be left unset. Unset is stored as infinity so comparisons need no special case.
+BOUNDS = ("rounds", "tokens", "wall", "evaluations")
+DAY = 86400  # The reference setting caps a run at 24 hours (paper, Appendix D).
+# Scripted runs spend nothing, so they carry their own accounting values. A live run states its own.
+SCRIPTED = dict(reserve=256, max_response=128, grace=1)
+# The offline demo is small, and says so here. No other profile has a budget or a round count.
+DEMO = dict(rounds=3, tokens=10_000, evaluations=10_000, ordered=True)
+
+
+def positive(value, integer=True):
+    kinds = (int,) if integer else (int, float)
+    return type(value) in kinds and isfinite(value) and value > 0
 
 
 @dataclass(frozen=True)
 class Config:
     k: int = 3
     depth: int = 2
-    rounds: int = 3
-    tokens: int = 10_000
+    rounds: int | None = None
+    tokens: int | None = None
+    wall: int | None = None
+    evaluations: int | None = None
+    prices: dict | None = None
+    cost: float | None = None
     schedule: str = "tokens"
     levels: dict = field(default_factory=dict)
-    history: int = 6
     effort: str = "high"
     model: str = "scripted"
     seed: int = 17
-    parallel: int = 9
-    wall: int = 86400
-    evaluations: int = 10_000
-    reserve: int = 256
-    max_response: int = 128
+    parallel: int | None = None
+    evaluation_parallel: int = 1
+    reserve: int | None = None
+    max_response: int | None = None
     min_samples: int = 3
-    assignment_tokens: int = 4096
-    context_bytes: int = 65536
+    assignment_tokens: int | None = None
+    call_timeout: float | None = None
+    grace: float = 0
     hard: bool = False
-    prices: dict | None = None
-    cost: float | None = None
-    ordered: bool = True
+    ordered: bool = False
     profile_name: str = "offline"
     live: bool = False
 
     def __post_init__(self):
-        for name in (
-            "k",
-            "rounds",
-            "tokens",
-            "parallel",
-            "wall",
-            "evaluations",
-            "reserve",
-            "max_response",
-            "min_samples",
-            "assignment_tokens",
-            "context_bytes",
-        ):
-            if type(getattr(self, name)) is not int or getattr(self, name) < 1:
+        for name in BOUNDS:
+            value = getattr(self, name)
+            if value is None or value == inf:
+                object.__setattr__(self, name, inf)
+            elif not positive(value):
+                raise ValueError(f"{name} must be a positive integer or unset")
+        for name in ("k", "evaluation_parallel", "min_samples"):
+            if not positive(getattr(self, name)):
                 raise ValueError(f"{name} must be a positive integer")
-        for name in ("history", "depth", "seed"):
+        for name in ("parallel", "assignment_tokens"):
+            if getattr(self, name) is not None and not positive(getattr(self, name)):
+                raise ValueError(f"{name} must be a positive integer or unset")
+        for name in ("reserve", "max_response"):
+            if not positive(getattr(self, name)):
+                raise ValueError(f"{name} must be set to a positive integer")
+        if self.call_timeout is not None and not positive(self.call_timeout, integer=False):
+            raise ValueError("call_timeout must be positive or unset")
+        if type(self.grace) not in (int, float) or not isfinite(self.grace) or self.grace < 0:
+            raise ValueError("grace must be a nonnegative number of seconds")
+        for name in ("depth", "seed"):
             if type(getattr(self, name)) is not int or getattr(self, name) < 0:
                 raise ValueError(f"{name} must be a nonnegative integer")
-        if self.k > 64 or self.depth > 8 or self.k**self.depth > 256 or self.parallel > 256:
-            raise ValueError("maximum 256 tracks and threads, K <= 64 and depth <= 8")
         if (self.depth == 0) != (self.k == 1):
             raise ValueError("solo requires K=1 and depth=0, trees require K>=2")
-        if self.wall > 86400 or self.schedule not in ("tokens", "rounds", "off"):
-            raise ValueError("wall <= 86400 and schedule tokens, rounds or off required")
+        if self.schedule not in ("tokens", "rounds", "off"):
+            raise ValueError("schedule must be tokens, rounds or off")
         if (
             self.effort not in ("low", "medium", "high", "xhigh")
             or not isinstance(self.model, str)
@@ -64,16 +80,18 @@ class Config:
             raise ValueError("invalid model or effort")
         if any(type(x) is not bool for x in (self.hard, self.ordered, self.live)):
             raise ValueError("invalid switch")
-        if self.profile_name not in ("reference", "solo", "lean", "offline"):
+        if self.profile_name not in ("reference", "solo", "offline"):
             raise ValueError("unknown profile")
-        if self.profile_name == "reference" and (self.k, self.depth, self.effort) != (3, 2, "high"):
-            raise ValueError("reference requires K=3 depth=2 and high effort")
-        if self.profile_name == "lean" and (self.k, self.depth) != (2, 2):
-            raise ValueError("lean requires K=2 depth=2")
+        if self.profile_name == "reference" and (
+            (self.k, self.depth, self.effort) != (3, 2, "high") or self.wall > DAY
+        ):
+            raise ValueError("reference requires K=3 depth=2, high effort and at most 24 hours")
         if self.profile_name == "solo" and self.depth:
             raise ValueError("solo requires a single track")
         if self.live and (self.profile_name == "offline" or self.model == "scripted"):
             raise ValueError("live requires a named profile and explicit model")
+        if self.live and self.ordered:
+            raise ValueError("dispatch-order commits are for scripted runs")
         if not isinstance(self.levels, dict):
             raise ValueError("levels must be a mapping")
         levels = {int(k): v for k, v in self.levels.items()}
@@ -97,25 +115,38 @@ class Config:
                 or not all(type(v) in (float, int) and isfinite(v) and v >= 0 for v in self.prices.values())
             ):
                 raise ValueError("prices require input, cached_input and output per token")
-        if self.cost is not None and (
-            not self.prices
-            or type(self.cost) not in (float, int)
-            or not isfinite(self.cost)
-            or self.cost <= 0
-        ):
+        if self.cost is not None and (not self.prices or not positive(self.cost, integer=False)):
             raise ValueError("positive cost limit requires prices")
+        # A cached evaluation is free, so an evaluation limit alone cannot end a run.
+        if self.cost is None and all(getattr(self, name) == inf for name in ("tokens", "wall", "rounds")):
+            raise ValueError("set at least one finite bound: tokens, wall, cost or rounds")
+        if self.depth and self.schedule == "tokens" and self.tokens == inf:
+            raise ValueError("the token schedule requires a token budget")
+        if self.schedule == "rounds" and self.rounds == inf:
+            raise ValueError("the round schedule requires a finite round count")
 
     @classmethod
     def profile(cls, name, **overrides):
         settings = {
-            "reference": {},
-            "offline": {},
+            "reference": dict(wall=DAY),
             "solo": dict(k=1, depth=0, schedule="off"),
-            "lean": dict(k=2, depth=2, history=2),
+            "offline": DEMO,
         }
         if name not in settings:
             raise ValueError("unknown profile")
-        return cls(profile_name=name, **(settings[name] | overrides))
+        scripted = {} if overrides.get("live") else SCRIPTED
+        return cls(profile_name=name, **(scripted | settings[name] | overrides))
+
+    def record(self):
+        """The serializable form. An unset bound is null."""
+        data = asdict(self)
+        for name in BOUNDS:
+            if data[name] == inf:
+                data[name] = None
+        return data
+
+    def tracks(self):
+        return self.k**self.depth
 
     def milestones(self):
         if self.schedule == "off" or not self.depth:

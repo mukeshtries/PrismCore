@@ -1,0 +1,24 @@
+{
+  "public": "Optimize the kernel built by KernelBuilder.build_kernel in perf_takehome.py. The score is the number of clock cycles the kernel takes on the simulated machine for forest_height=10, rounds=16, batch_size=256. Fewer cycles are better. The kernel is scored on a frozen copy of the simulator with a single core: it must produce the correct output values on eight fresh random inputs, and is then timed once. A kernel that fails any check scores 295468. Only perf_takehome.py is scored. Changes to problem.py or to tests/ have no effect on the score. problem.py documents the machine. Check your work with `${PYTHON} tests/submission_tests.py`.",
+  "metric": "min",
+  "artifact": "perf_takehome.py",
+  "initial": {"file": "${KERNEL_TAKEHOME}/perf_takehome.py"},
+  "support": {
+    "problem.py": {"file": "${KERNEL_TAKEHOME}/problem.py"},
+    "tests/frozen_problem.py": {"file": "${KERNEL_TAKEHOME}/tests/frozen_problem.py"},
+    "tests/submission_tests.py": {"file": "${KERNEL_TAKEHOME}/tests/submission_tests.py"}
+  },
+  "training": [{"forest_height": 10, "rounds": 16, "batch_size": 256, "checks": 8}],
+  "evaluator": {
+    "entry": ["${PYTHON}", "driver.py"],
+    "files": {
+      "driver.py": "driver.py",
+      "build.py": "build.py",
+      "problem.py": "${KERNEL_TAKEHOME}/problem.py",
+      "frozen_problem.py": "${KERNEL_TAKEHOME}/tests/frozen_problem.py"
+    },
+    "toolchain": ["${PYTHON_PREFIX}"],
+    "check": ["${PYTHON}", "-c", "import sys; print(sys.version)"],
+    "limits": {"time": 120, "cpu": 120, "memory": 2147483648}
+  }
+}

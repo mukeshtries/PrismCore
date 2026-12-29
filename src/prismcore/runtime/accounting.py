@@ -75,6 +75,9 @@ class Budget:
                     value = raw.get(field) if isinstance(raw, dict) else None
                     return value if type(value) is int and value >= 0 else None
 
+                if count("input") == 0:
+                    # Every call sends a prompt. A turn that counts no input tokens reported no usage.
+                    raw = {}
                 inp, out = count("input"), count("output")
                 cache, reasoning = count("cached_input_subset") or 0, count("reasoning_subset") or 0
                 if inp is not None and out is not None and cache <= inp and reasoning <= out:

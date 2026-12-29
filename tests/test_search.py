@@ -2,10 +2,13 @@ import json
 import unittest
 
 from prismcore.config import Config
+from prismcore.evaluation.task import Task, demo
+from prismcore.orchestration.planning import preview
 from prismcore.orchestration.search import Candidate, Schedule, Track, Tree, decide, select
-from prismcore.workers.protocol import directions, proposal
+from prismcore.workers.protocol import directions, schema, text, validate_decisions
 from prismcore.workers.worker import Context
 from tests import FIXTURES
+from tests.support import decisions, offline
 
 DATA = json.loads((FIXTURES / "exchange.json").read_text())
 
@@ -23,21 +26,13 @@ def candidate(label, score, data=None):
     )
 
 
-def decisions(actions, note="use the other approach"):
-    return {
-        "decisions": [
-            dict(slot=key, action=value, reason="fit", note=note if value == "combine" else None)
-            for key, value in actions.items()
-        ]
-    }
-
-
 class Exchange(unittest.TestCase):
     def setUp(self):
-        self.cfg = Config(tokens=DATA["budget_tokens"])
+        self.cfg = offline(tokens=DATA["budget_tokens"])
         self.tree = Tree(self.cfg, list(DATA["snapshot"]))
         self.tracks = {
-            k: Track(k, {"representation": k}, candidate(k, v)) for k, v in DATA["snapshot"].items()
+            k: Track(k, dict(representation=k, construction="make", improvement="tune"), candidate(k, v))
+            for k, v in DATA["snapshot"].items()
         }
         self.target = self.tracks[DATA["receiver"]]
 
@@ -96,9 +91,17 @@ class Exchange(unittest.TestCase):
 
     def test_duplicate_payload_ties_and_missing_slots(self):
         batch = {k: candidate(k, v, "same") for k, v in (("x", 104), ("y", 104))}
-        view = Context(self.cfg).receiver(self.target, batch, "min")
-        self.assertEqual(len(view["artifacts"]), 2)
-        self.assertEqual(len(view["offers"]), 2)
+        request = Context(demo()).receiver(self.target, batch, "min")
+        self.assertTrue(request.agent)
+        self.assertIsNone(request.artifact)
+        self.assertEqual(
+            set(request.files),
+            {"best/candidate.json", "best/record.json", "context/attempts.jsonl"}
+            | {f"offers/{slot}/{name}" for slot in batch for name in ("candidate.json", "record.json")},
+        )
+        self.assertEqual(request.files["offers/x/candidate.json"], request.files["offers/y/candidate.json"])
+        self.assertIn("Slots: x, y", request.prompt)
+        self.assertIn(demo().public, request.prompt)
         with self.assertRaises(ValueError):
             decide(self.target, batch, decisions({"x": "adopt"}), "min")
         self.assertEqual(self.target.history, [])
@@ -122,8 +125,8 @@ class Exchange(unittest.TestCase):
 
     def test_depth_and_round_schedule(self):
         with self.assertRaises(ValueError):
-            Config(k=2, depth=3)
-        cfg = Config(k=2, depth=3, schedule="rounds", levels={1: [1], 2: [2], 3: [1]})
+            offline(k=2, depth=3)
+        cfg = offline(k=2, depth=3, schedule="rounds", levels={1: [1], 2: [2], 3: [1]})
         tree = Tree(cfg)
         self.assertEqual((len(tree.nodes), len(tree.leaves)), (7, 8))
         tracks = {k: Track(k, {}, candidate(k, i)) for i, k in enumerate(tree.leaves)}
@@ -144,34 +147,94 @@ class Protocol(unittest.TestCase):
             with self.assertRaises(ValueError):
                 directions({"directions": seq}, 2)
 
-    def test_edit_validation(self):
-        edit = dict(parent="p", replacements=[dict(old="abc", new="def")])
-        result = dict(artifact=None, edit=edit, summary="edited", change="swap")
-        self.assertEqual(proposal(result, "p", "abc!"), "def!")
-        for parent, text in [("q", "abc!"), ("p", "abc abc"), ("p", "a")]:
-            with self.assertRaises(ValueError):
-                proposal(result, parent, text)
-        for invalid in (
-            dict(result, score=0),
-            dict(result, artifact="extra"),
-            dict(result, summary="bad\nline"),
-            dict(result, edit=None),
-        ):
-            with self.assertRaises(ValueError):
-                proposal(invalid, "p", "abc")
+    def test_only_structure_is_checked(self):
+        long = "first line\nsecond line " + "x" * 5000
+        a = dict(representation=long, construction="build", improvement="search")
+        b = dict(a, representation="map")
+        self.assertEqual(directions({"directions": [a, b]}, 2), [a, b])
+        batch = {"x": candidate("x", 1), "y": candidate("y", 2)}
+        actions = validate_decisions(decisions({"x": "combine", "y": "ignore"}, long), batch)
+        self.assertEqual(actions["x"]["note"], long)
+        for reason, rows in [
+            ("one decision for each of the 2 slots", decisions({"x": "adopt"})),
+            ("unknown slot 'z'", decisions({"x": "adopt", "z": "ignore"})),
+            ("slot x has more than one decision", {"decisions": decisions({"x": "adopt"})["decisions"] * 2}),
+            ("slot y has no valid action", decisions({"x": "adopt", "y": "merge"})),
+            ("more than one combination", decisions({"x": "combine", "y": "combine"})),
+            ("no integration note", decisions({"x": "combine", "y": "ignore"}, " \n")),
+            ("one decision for each", None),
+        ]:
+            with self.assertRaisesRegex(ValueError, reason):
+                validate_decisions(rows, batch)
+        self.assertEqual(text(" two\n lines\t here "), "two lines here")
+        self.assertEqual(text(None), "")
+        self.assertEqual(set(schema("worker")["properties"]), {"summary", "change"})
 
-    def test_profile_and_limits(self):
-        self.assertEqual(Config.profile("lean").history, 2)
-        self.assertEqual(Config.profile("solo").depth, 0)
-        self.assertEqual(Config.profile("reference").effort, "high")
+    def test_profiles_and_bounds(self):
+        self.assertEqual(Config.profile("solo", rounds=1).depth, 0)
+        reference = Config.profile("reference", tokens=1000)
+        self.assertEqual(
+            (reference.effort, reference.wall, reference.record()["rounds"]), ("high", 86400, None)
+        )
+        self.assertIsNone(reference.assignment_tokens)
+        self.assertIsNone(reference.call_timeout)
+        self.assertFalse(reference.ordered)
+        # Only the offline demo carries a budget and a round count.
+        self.assertEqual((offline().rounds, offline().tokens, offline().ordered), (3, 10_000, True))
+        # Tree size is bounded by nothing but the configuration.
+        self.assertEqual(offline(k=20, depth=2).tracks(), 400)
         for kwargs in (
             {"k": 0},
             {"rounds": -1},
             {"tokens": True},
-            {"history": -1},
             {"schedule": "bad"},
             {"levels": {3: [10]}},
-            {"wall": 86401},
+            {"grace": -1},
+            {"call_timeout": 0},
         ):
             with self.assertRaises(ValueError):
-                Config(**kwargs)
+                offline(**kwargs)
+        for name, kwargs, reason in (
+            ("lean", {}, "unknown profile"),
+            ("reference", {"tokens": 1000, "wall": 86401}, "24 hours"),
+            ("solo", {}, "at least one finite bound"),
+            ("solo", {"evaluations": 10}, "at least one finite bound"),
+            ("reference", {"wall": 60, "schedule": "tokens"}, "token schedule requires a token budget"),
+            ("solo", {"tokens": 100, "schedule": "rounds"}, "round schedule requires a finite round count"),
+            # A live run states its own reservation and maximum response.
+            ("solo", {"tokens": 100, "live": True, "model": "m"}, "reserve must be set"),
+            ("solo", {"tokens": 100, "live": True, "model": "m", "reserve": 9}, "max_response must be set"),
+            (
+                "solo",
+                {"tokens": 100, "live": True, "model": "m", "reserve": 9, "max_response": 9, "ordered": True},
+                "scripted runs",
+            ),
+        ):
+            with self.assertRaisesRegex(ValueError, reason):
+                Config.profile(name, **kwargs)
+        live = Config.profile("solo", tokens=100, live=True, model="m", reserve=9, max_response=9)
+        self.assertEqual((live.grace, live.record()["wall"]), (0, None))
+
+    def test_preview_without_a_round_count(self):
+        plan = preview(Config.profile("reference", tokens=1000))
+        self.assertEqual(plan["calls"], dict(root=1, group=3, worker=None, receiver=99))
+        self.assertEqual((plan["rounds"], plan["expected_tokens"]), (None, "unknown"))
+        self.assertEqual(plan["budget"], dict(tokens=1000, wall=86400, evaluations=None, cost=None))
+
+    def test_task_owns_the_artifact_limit_and_layout(self):
+        self.assertTrue(Task("p", "x" * 200_000, "min", [1]).fits("y" * 10**6))
+        self.assertFalse(demo().fits("x" * 65537))
+        for fields in (
+            dict(artifact="context/a.py"),
+            dict(artifact="../a.py"),
+            dict(artifact="/a.py"),
+            dict(artifact="record.json"),
+            dict(support={"offers/readme": "x"}),
+            dict(artifact="a.py", support={"a.py": "x"}),
+            dict(artifact="a", support={"a/b": "x"}),
+            dict(artifact_bytes=0),
+        ):
+            with self.assertRaises(ValueError):
+                Task("p", "x", "min", [1], **fields)
+        with self.assertRaisesRegex(ValueError, "artifact size limit"):
+            Task("p", "xx", "min", [1], artifact_bytes=1)

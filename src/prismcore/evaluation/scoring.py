@@ -1,10 +1,13 @@
-"""Evaluation results, their validation and the built-in scorer."""
+"""Evaluation results, their validation and the demo scorer."""
 
 import inspect
 from dataclasses import asdict, dataclass
 from math import isfinite
 
 from ..serialization import digest, encode, parse
+
+# The shared status vocabulary (paper A.2). "tampered" and "invalid_score" are set by the runtime only.
+STATUSES = ("ok", "wrong_answer", "timeout", "memory", "crash", "invalid_output", "infrastructure")
 
 
 @dataclass(frozen=True)
@@ -22,13 +25,13 @@ def failure(status, count, detail=""):
 
 
 class Scorer:
-    """The mean of per-instance L1 distances, negated for maximization."""
+    """The demo scorer: the mean of per-instance L1 distances, negated for maximization."""
 
     def __init__(self, task):
         self.task = task
         self.identity = digest(inspect.getsource(type(self)))
         self.width = len(task.training[0]) if isinstance(task.training[0], list) else 0
-        if not 1 <= self.width <= 128 or not all(self.valid(x) for x in task.training + task.heldout):
+        if not self.width or not all(self.valid(x) for x in task.training + task.heldout):
             raise ValueError("expected equal-sized integer targets in [-99,99]")
 
     def valid(self, values):
@@ -40,7 +43,7 @@ class Scorer:
 
     def score(self, artifact, instances):
         try:
-            data = parse(artifact) if len(artifact.encode()) <= 65536 else None
+            data = parse(artifact)
         except (ValueError, RecursionError):
             data = None
         if not self.valid(data):
@@ -64,33 +67,22 @@ def valid_number(value):
 
 
 def checked(result, count):
+    """Accept any structurally valid result. The aggregate and its penalties are the task's own rule."""
     if (
         not isinstance(result, Result)
         or not isinstance(result.feedback, list)
         or len(result.feedback) != count
+        or result.status not in STATUSES
+        or not (valid_number(result.score) or (result.score is None and result.status != "ok"))
     ):
-        return failure("invalid_score", count)
-    if result.status not in (
-        "ok",
-        "wrong_answer",
-        "timeout",
-        "crash",
-        "invalid_output",
-        "infrastructure",
-        "isolation",
-    ):
-        return failure("invalid_score", count)
-    if result.status == "ok" and not valid_number(result.score):
-        return failure("invalid_score", count)
-    if result.status != "ok" and result.score is not None:
         return failure("invalid_score", count)
     for row in result.feedback:
-        if not isinstance(row, dict) or set(row) != {"status", "score", "feedback"}:
-            return failure("invalid_score", count)
-        if row["status"] == "ok":
-            if not valid_number(row["score"]):
-                return failure("invalid_score", count)
-        elif result.status == "ok" or row["score"] is not None:
+        if (
+            not isinstance(row, dict)
+            or set(row) != {"status", "score", "feedback"}
+            or row["status"] not in STATUSES
+            or not (valid_number(row["score"]) or (row["score"] is None and row["status"] != "ok"))
+        ):
             return failure("invalid_score", count)
     try:
         encode(asdict(result))

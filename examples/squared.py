@@ -1,4 +1,5 @@
-"""Trusted data-only checker. Candidate text is parsed exclusively as JSON."""
+"""Trusted driver for inert data. The candidate is parsed as JSON and never executed,
+so the task declares no limits and no sandboxed child is needed."""
 
 import json
 import sys

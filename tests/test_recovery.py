@@ -5,22 +5,19 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 
-from prismcore.config import Config
 from prismcore.evaluation.scoring import Scorer
 from prismcore.evaluation.task import demo
 from prismcore.providers.scripted import Scripted
 from prismcore.runtime.engine import Run, audit, fork, pause
 from prismcore.storage import Store
-from tests.test_runtime import proposal, reply
-from tests.test_search import decisions
+from tests.support import decisions, edit, offline, records, reply, workspaces
 
 
-def script(req, cancel):
+def script(req, work, cancel):
     if req.role == "worker":
-        return reply(proposal("[5,0,0]" if req.actor.endswith("1") else "[0,5,0]"))
+        return edit(req, work, "[5,0,0]" if req.actor.endswith("1") else "[0,5,0]")
     if req.role == "receiver":
-        return reply(decisions({x["slot"]: "combine" for x in req.view["offers"]}))
-    return reply(Scripted.split(req.view))
+        return reply(decisions(dict.fromkeys(records(work), "combine")))
 
 
 class Recovery(unittest.TestCase):
@@ -29,7 +26,7 @@ class Recovery(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
         self.path = self.root / "run"
-        self.cfg = Config.profile("lean", rounds=3, schedule="rounds", levels={1: [1]}, parallel=4)
+        self.cfg = offline(k=2, depth=2, rounds=3, schedule="rounds", levels={1: [1]}, parallel=4)
         self.provider = Scripted(script=script)
 
     def start(self, **kwargs):
@@ -44,6 +41,12 @@ class Recovery(unittest.TestCase):
         for name in ("calls", "trace", "winner", "decisions", "usage", "cache_hits"):
             self.assertEqual(after[name], baseline[name])
         self.assertEqual(sum(row["reference"] is not None for row in after["trace"]), 4)
+        # The pairing made before the pause reached the resumed worker's workspace.
+        paired = [w for w in workspaces(Store(self.path)) if w["reference"]]
+        self.assertEqual(len(paired), 4)
+        for call in paired:
+            self.assertEqual(call["files"]["reference/note.md"], "use the other approach")
+            self.assertNotEqual(call["files"]["reference/candidate.json"], call["files"]["candidate.json"])
         self.assertEqual(audit(self.path), after)
         with self.assertRaises(ValueError):
             Run.resume(self.path, provider=self.provider).execute()
@@ -137,18 +140,24 @@ class Recovery(unittest.TestCase):
         audit(self.path)
         self.assertEqual(before, {p: p.read_bytes() for p in self.path.rglob("*") if p.is_file()})
         rows = store.read()
-        key = next(data["effect"]["view"] for op, data in rows if op == "start")
+        # A recorded workspace file: the candidate one worker started from.
+        name = "context/attempts.jsonl"
+        target = next(
+            n for n, (op, data) in enumerate(rows) if op == "start" and data["effect"]["round"] == 2
+        )
+        key = rows[target][1]["effect"]["files"][name]
         (store.blobs / key).write_text("{}")
         with self.assertRaises(ValueError):
             audit(self.path)
         (store.blobs / key).write_bytes(before[store.blobs / key])
-        # Rehash a changed view to exercise semantic replay, not just corruption detection.
-        modified = store.put({"task": "altered"})
+        # Rehash a changed file to exercise semantic replay, not just corruption detection:
+        # the audit rebuilds every request and compares each file with what was stored.
+        modified = store.put("altered")
         (self.path / "events").write_bytes(b"")
         store.tails.clear()
-        for op, data in rows:
-            if op == "start" and data["effect"]["view"] == key:
-                data["effect"]["view"] = modified
+        for n, (op, data) in enumerate(rows):
+            if n == target:
+                data["effect"]["files"][name] = modified
             store.append(op, data)
         with self.assertRaisesRegex(ValueError, "replay"):
             audit(self.path)
@@ -159,7 +168,7 @@ class Recovery(unittest.TestCase):
             audit(self.path)
 
     def test_seeded_runs(self):
-        reports = [Run(self.root / str(n), Config(seed=31), demo()).execute() for n in range(2)]
+        reports = [Run(self.root / str(n), offline(seed=31), demo()).execute() for n in range(2)]
         self.assertEqual(reports[0], reports[1])
         self.assertEqual(reports[0], audit(self.root / "0"))
 

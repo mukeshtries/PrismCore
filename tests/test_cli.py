@@ -20,7 +20,7 @@ class Cli(unittest.TestCase):
         return json.loads(proc.stdout) if status == 0 else proc.stderr
 
     def test_commands(self):
-        preview = self.cli("preview", "--profile", "reference", "--rounds", "12")
+        preview = self.cli("preview", "--profile", "reference", "--rounds", "12", "--tokens", "100000")
         self.assertEqual(preview["calls"], dict(root=1, group=3, worker=108, receiver=99))
         self.assertEqual(preview["expected_tokens"], "unknown")
         result = self.cli("run", self.path, "--seed", "17")
@@ -39,7 +39,24 @@ class Cli(unittest.TestCase):
         self.cli("run", self.path, "--live", "--tokens", "3000", "--model", "test", status=2)
         self.cli("run", self.path, "--profile", "reference", "--k", "2", status=2)
         self.cli("run", self.path, "--rounds", "0", status=2)
+        self.cli("run", self.path, "--profile", "lean", status=2)
+        # Rounds are unbounded by default, so a run needs a budget that ends it.
+        self.assertIn("at least one finite bound", self.cli("run", self.path, "--profile", "solo", status=2))
+        # A live run has no fallback for its reservation or maximum response.
+        live = ("run", self.path, "--live", "--profile", "solo", "--model", "test", "--tokens", "3000")
+        self.assertIn("reserve must be set", self.cli(*live, status=2))
+        self.assertIn("max_response must be set", self.cli(*live, "--reserve", "500", status=2))
         self.assertFalse(self.path.exists())
+
+    def test_reference_run_with_only_a_token_budget(self):
+        preview = self.cli("preview", "--profile", "reference", "--tokens", "20000")
+        self.assertEqual(preview["calls"], dict(root=1, group=3, worker=None, receiver=99))
+        result = self.cli("run", self.path, "--profile", "reference", "--tokens", "20000")
+        self.assertEqual(result["stop"], "tokens")
+        self.assertEqual(result["milestones"], [10, 20, 25, 30, 40, 50, 60, 70, 75, 80, 90])
+        self.assertEqual(len(result["actors"]), 13)
+        self.assertGreater(result["calls"]["worker"], 9 * 3)
+        self.assertEqual(result, self.cli("audit", self.path))
 
     def test_fork_and_resume(self):
         self.cli("run", self.path, "--profile", "solo", "--rounds", "1")
@@ -51,18 +68,22 @@ class Cli(unittest.TestCase):
         self.assertEqual(self.cli("audit", child), result)
 
     def test_external_task(self):
-        result = self.cli("run", self.path, "--profile", "solo", "--task", EXAMPLES / "task.json")
+        result = self.cli(
+            "run", self.path, "--profile", "solo", "--rounds", "3", "--task", EXAMPLES / "task.json"
+        )
         self.assertEqual(result["stop"], "rounds")
         self.assertEqual(result["calls"]["worker"], 3)
         self.assertEqual(result, self.cli("audit", self.path))
         self.assertIsNotNone(result["winner"]["score"])
 
     def test_price_and_mode_specific_preview(self):
-        self.cli("run", self.path, "--profile", "solo")
+        self.cli("run", self.path, "--profile", "solo", "--rounds", "3")
         preview = self.cli(
             "preview",
             "--profile",
             "solo",
+            "--rounds",
+            "3",
             "--measured",
             self.path,
             "--prices",
@@ -78,6 +99,10 @@ class Cli(unittest.TestCase):
             "example",
             "--tokens",
             "10",
+            "--reserve",
+            "4",
+            "--max-response",
+            "4",
             "--measured",
             self.path,
         )

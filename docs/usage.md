@@ -1,6 +1,6 @@
 # Usage guide
 
-Use Python 3.11 or later on a POSIX system. Install the package with `pip install -e .` and run these commands from the repository root. The package uses only the standard library. The built-in task runs in process. The external checker example and its isolation tests require macOS with /usr/bin/sandbox-exec.
+Use Python 3.11 or later on a POSIX system. Install the package with `pip install -e .` and run these commands from the repository root. The package uses only the standard library. The built-in task runs in process. Tasks with their own evaluator, and live execution, require macOS with `/usr/bin/sandbox-exec`.
 
 ## Offline quick start
 
@@ -8,7 +8,7 @@ Use Python 3.11 or later on a POSIX system. Install the package with `pip instal
 prismcore --help
 prismcore run --help
 python -m unittest discover -v
-prismcore preview --profile reference --rounds 12
+prismcore preview --profile reference --tokens 1000000
 prismcore run runs/demo-a --seed 17
 prismcore run runs/demo-b --seed 17
 prismcore audit runs/demo-a
@@ -18,40 +18,59 @@ cmp runs/demo-a/report.json runs/demo-b/report.json
 cat runs/demo-a/winner.txt
 ```
 
-Use fresh output paths for each run. The supplied examples use the built-in deterministic provider. The CLI prints JSON, and a run creates a private directory with the report, winner, ordered events, independent evaluator journal and content-addressed blobs. The report includes ordered decisions, the score trace against cumulative tokens, token estimates, role and actor totals, cache hits and winner ancestry. A null winner means the run produced no eligible solution or failed an isolation check.
+Use fresh output paths for each run. The supplied examples use the built-in deterministic provider. The CLI prints JSON, and a run creates a private directory with the report, winner, ordered events, independent evaluator journal and content-addressed blobs. The report includes ordered decisions, the score trace against cumulative tokens, token estimates, role and actor totals, cache hits, tool events by type, the access audit and winner ancestry. A null winner means the run produced no eligible solution or its evaluator changed during the run.
 
-The demo minimizes mean Manhattan distance across three training targets. It starts at [0,0,0]. The checker reports the signed coordinate errors and per-instance scores. The scripted provider uses seeded coordinate updates, occasional harmful changes and reference transfers. The held-out target is evaluated independently after search. Search selection uses the training metric.
+The demo minimizes mean Manhattan distance across three training targets. It starts at [0,0,0]. The scorer reports the signed coordinate errors and per-instance scores. The scripted provider edits the candidate file in its workspace with seeded coordinate updates, occasional harmful changes and reference transfers. The held-out target is evaluated independently after search. Search selection uses the training metric.
 
-The audit verifies the hash chains, blob digests and evaluation identities, replays the state transitions, reconstructs each prompt and view, and compares the report and winner file. It makes zero provider and evaluator calls. Run IDs and execution paths are outside the deterministic report. Keep the run directory private because it contains the task and evaluator records.
+The audit verifies the hash chains, blob digests and evaluation identities, replays the state transitions, rebuilds each request and compares its prompt and workspace files with the recorded ones, and compares the report and winner file. It makes zero provider and evaluator calls. Run IDs and execution paths are outside the deterministic report. Keep the run directory private because it contains the task and evaluator records.
 
 ## Profiles and budgets
 
-- Offline defaults to K=3, depth 2, three rounds per track, seed 17, nine concurrent assignments, six history entries, 10,000 simulated tokens and 10,000 instance checks. One scripted call advances the clock by one simulated second. Completion is committed in dispatch order. Use --completion-order for a race test.
-- Reference fixes K=3, depth 2 and high effort. The startup needs one root and three group calls. A full ordinary round uses nine workers. The eleven milestones can trigger 99 receiver calls when enough rounds remain. The 50% event has 36 slots in nine batches. A combination consumes the next normal proposal.
-- Lean fixes K=2, depth 2, defaults to two history entries and uses exact parent-bound edits when possible. Solo uses one track with the public task as its instruction. Neither solo nor lean needs a live provider.
-- Token schedules use shared charged tokens, including estimates and all coordinators. The default within-group interval is 10% and the outside interval is 25%. The scheduler merges coincident events and freezes offers before any receiver acts. Each track can serve one queued event per following round. Unserved milestones appear in the report.
-- Use --schedule off to disable migration. Use --schedule rounds for intervals of four and eight completed rounds. Round schedules synchronize only at configured milestones. Levels count upward from the leaf, and depths above two require explicit schedules for every additional level.
-- Use --config with a JSON object whose keys match the long option names with underscores. CLI flags take precedence. Use --levels with a JSON object mapping levels to milestone lists.
+A run ends when its budget is spent. Set at least one of `--tokens`, `--wall`, `--cost` or `--rounds`. `--rounds` is optional and unbounded by default. `--evaluations` limits uncached instance evaluations but does not bound a run by itself, because a cached evaluation is free.
+
+- Offline is the demo. It sets its own small values: K=3, depth 2, three rounds per track, 10,000 simulated tokens, 10,000 instance evaluations and commits in dispatch order, so two runs with one seed are identical. One scripted call advances the clock by one simulated second. Use `--completion-order` for a race test.
+- Reference fixes K=3, depth 2, high effort and a ceiling of 24 hours. It has no default budget, so give it `--tokens`. The startup needs one root and three group calls. The eleven milestones can trigger 99 receiver calls. The 50% event has 36 slots in nine batches. A combination consumes the next normal proposal.
+- Solo uses one track with the public task as its instruction and no exchange. Give it a bound such as `--rounds 3`.
+- Token schedules use shared charged tokens, including estimates and all orchestrators. The default within-group interval is 10% and the outside interval is 25%. The scheduler merges coincident events and freezes offers before any receiver acts. Each track can serve one queued event per following round. Unserved milestones appear in the report. The token schedule needs `--tokens`.
+- Use `--schedule off` to disable migration. Use `--schedule rounds` for intervals of four and eight completed rounds. It needs a finite `--rounds`. Round schedules synchronize only at configured milestones. Levels count upward from the leaf, and depths above two require explicit schedules for every additional level.
+- Use `--config` with a JSON object whose keys match the long option names with underscores. CLI flags take precedence. Use `--levels` with a JSON object mapping levels to milestone lists.
 
 ```sh
+prismcore run runs/reference --profile reference --tokens 20000
 prismcore run runs/solo --profile solo --rounds 3
-prismcore run runs/lean --profile lean --schedule rounds --levels '{"1":[1,2],"2":[2]}'
+prismcore run runs/small --k 2 --depth 2 --schedule rounds --levels '{"1":[1,2],"2":[2]}'
 prismcore run runs/deep --k 2 --depth 3 --levels '{"3":[50]}'
 prismcore preview --measured runs/demo-a
 ```
 
-The preview reports planned invocations and the upper bound on exchange batches. The receiver count accounts for rounds available to use those batches. Without matching measured role averages, usage is unknown. --prices accepts a JSON object with per-token prices for input, cached_input and output in one currency. --cost sets a limit in that currency. Prices have no built-in defaults. Cached input and reasoning are included in input and output respectively. The report splits reported, estimated and simulated tokens.
+The preview reports planned invocations and the upper bound on exchange batches. With unbounded rounds the worker count is unknown and the preview shows null. Without matching measured role averages, usage is unknown. `--prices` accepts a JSON object with per-token prices for input, cached_input and output in one currency. `--cost` sets a limit in that currency. Prices have no built-in defaults. Cached input and reasoning are included in input and output respectively. The report splits reported, estimated and simulated tokens.
 
-The wall ceiling is 86,400 seconds. Default admission reserves 256 tokens per active call. Partial usage adds a configured maximum response of 128 tokens. Missing usage uses the largest completed role call or the reservation. After three samples the estimator caps the estimate at twice the fastest observed role rate times duration, with reported usage as a floor. Set --reserve and --max-response for the intended provider. Reservations do not advance migration clocks.
+Admission reserves `--reserve` tokens per active call. Partial usage adds `--max-response` tokens. Missing usage, including a turn that counts no input tokens, uses the largest completed call of that role or the reservation. After `--min-samples` samples the estimator caps the estimate at twice the fastest observed role rate times duration, with reported usage as a floor. Missing usage never rejects a reply. A live run must set `--reserve` and `--max-response`. A scripted run uses the scripted provider's own values, 256 and 128. Reservations do not advance migration clocks.
 
-A soft limit prevents new assignments while admitted calls settle. --hard signals active providers and blocks new proposals on exhaustion. An opaque call can overshoot before it reports usage. Each assignment is one proposal with a default 4,096-token allowance checked after evaluation. The evaluator admits each uncached batch atomically against the instance limit. Final repeats use the same evaluation budget. A final score can be null when the budget runs out.
+A soft limit prevents new assignments while admitted calls settle. `--hard` interrupts active agents on exhaustion. Whatever an interrupted worker left in its artifact file is still evaluated. An agent call has no time limit of its own. It ends with the run's wall time, or after `--call-timeout` seconds when that is set. `--assignment-tokens` is off by default. The evaluator admits each uncached batch atomically against the instance limit. Final repeats use the same evaluation budget. A final score can be null when the budget runs out.
 
-The local limits are 256 tracks, 256 concurrent jobs, K up to 64, depth up to eight, 65,536 bytes per artifact and 65,536 UTF-8 bytes per rendered prompt by default. An oversized prompt stops with its measured size. Artifacts are inline, deduplicated within each view and identified by local IDs. Each provider invocation receives a fresh copy of the authorized view. The CLI adapter uses a fresh temporary directory per call.
+Results are committed in completion order, so a slow track never delays another. `--parallel` limits concurrent agent calls and defaults to one per track. `--evaluation-parallel` limits concurrent evaluations separately and defaults to 1. Evaluations are pinned to dedicated cores where the operating system has a CPU affinity interface. macOS has none, and the manifest and report then say `not pinned`.
+
+The framework has no limit on tracks, K, depth, prompt size or artifact size. An artifact size limit, when there is one, belongs to the task.
+
+## Workspaces
+
+Every worker and every receiving orchestrator is an agent in a fresh private directory. Nothing is inlined in a prompt.
+
+| Call | Workspace |
+|---|---|
+| Worker | The starting candidate at the task's artifact filename, the task's support files, `context/feedback.json` with that candidate's evaluation, and `context/attempts.jsonl` with every earlier attempt of the track, one line each |
+| Worker, combine round | Also `reference/<artifact>`, `reference/record.json` and `reference/note.md` |
+| Receiver | `best/<artifact>` and `best/record.json`, one `offers/<slot>/` folder per offer with the candidate and its `record.json`, and `context/attempts.jsonl` |
+
+The worker edits the artifact file in place and ends with a short message holding a summary and the change. The file is read after the call ends and scored. A long or multi-line summary is normalized. A missing, unreadable or oversized artifact is recorded as a failed attempt with the exact reason, which the next round sees in `context/attempts.jsonl`.
+
+Tool use is normal and recorded with each reply. At the end of each segment the access audit lists every recorded command that named a path or URL outside its workspace or was denied by the sandbox, with the command as evidence. It is a report only. It reads command text, so it can list a path that was only mentioned and miss one that was computed.
 
 ## Pause, resume and fork
 
 ```sh
-prismcore run runs/long --rounds 200 --tokens 1000000
+prismcore run runs/long --tokens 1000000
 ```
 
 While that command is active, use a second terminal in the same directory.
@@ -60,7 +79,7 @@ While that command is active, use a second terminal in the same directory.
 prismcore pause runs/long
 ```
 
-Once the first process has exited, resume the same run. The original provider, task and search identity must match. Pass --task again for an external checker. A live resume requires --live again. Provider, runtime, effort or coordination changes at a paused boundary require a recorded reason via --approve. A changed environment, evaluator or search method is rejected.
+Once the first process has exited, resume the same run. The original provider, task and search identity must match. Pass `--task` again for a task with its own evaluator. A live resume requires `--live` again. Provider, runtime, effort or coordination changes at a paused boundary require a recorded reason via `--approve`. A changed environment, evaluator or search method is rejected.
 
 ```sh
 prismcore resume runs/long
@@ -70,40 +89,79 @@ prismcore resume runs/branch
 prismcore audit runs/branch
 ```
 
-Pause closes admission and gives active providers a quarter-second export window before cancellation. Admitted evaluations settle. Resume preserves pending combinations and reconciles durable evaluation IDs. A checker interrupted before its result was recorded has a charged infrastructure failure. A fork requires a clean boundary with no open wake or pairing. It copies the prefix, starts a fresh budget and records inherited totals separately. Rounds are absolute per-track totals. A round schedule on a fork starts from the recorded offset.
+Pause closes admission and interrupts active agents after `--grace` seconds, with the commands they started. The default is 0 for a live run and one second for a scripted run. Admitted evaluations settle. Resume preserves pending combinations and reconciles durable evaluation IDs. An evaluation interrupted before its result was recorded has a charged infrastructure failure. A fork requires a clean boundary with no open wake or pairing. It copies the prefix, starts a fresh budget and records inherited totals separately. Rounds are absolute per-track totals. A round schedule on a fork starts from the recorded offset.
 
 ## New task
 
 ```sh
-prismcore run runs/squared --task examples/task.json --profile solo
+prismcore run runs/squared --task examples/task.json --profile solo --rounds 3
 prismcore audit runs/squared
 ```
 
-Copy examples/task.json and examples/squared.py to create a task. The JSON fields are public, initial artifact text, metric (min or max), training instances, optional heldout instances, repeats and optional checker path relative to the JSON file. Omitting checker selects the built-in integer-vector scorer. All vectors must have equal width from 1 to 128 and values from -99 through 99. Maximization uses negative distance.
+A task file is a JSON object.
 
-The example checker reads a JSON object with artifact and instances from stdin. It emits one object on stdout with status, aggregate score and feedback. Provide a row with status, score and feedback for each instance. Successful scores are finite numbers. Failure scores are null. Preserve the task's checker, aggregation and penalties. Only public task text and training feedback enter model views. The scripted optimizer understands feedback objects with an errors vector. For other representations inject a provider through Run or choose a compatible live backend.
+| Field | Meaning |
+|---|---|
+| `public` | The task statement every agent sees |
+| `initial` | The starting candidate |
+| `artifact` | The candidate's filename in a workspace |
+| `artifact_bytes` | Optional size limit for a candidate |
+| `support` | Optional public files placed in every worker workspace, keyed by relative path |
+| `metric` | `min` or `max` |
+| `training`, `heldout` | Instances. Held-out instances never reach an agent |
+| `repeats` | Independent final scoring repeats |
+| `evaluator` | Optional. Omit it for the built-in integer-vector scorer |
 
-External checkers are trusted Python source. Treat candidate text as inert data, as the example does with JSON parsing. The adapter isolates the checker with a fresh directory, restricted file access, no network or process spawning, two CPU seconds, three wall seconds by default, 32 file descriptors, 1 MiB input and file size limits, and a 64 KiB checker source limit. It verifies the checker digest and flags unexpected files or processes. This distribution supports data-only tasks. Executable candidates and timing-sensitive benchmarks require a dedicated isolated executor and core allocation outside this adapter.
+`public`, `initial` and each support file may be text or `{"file": "path"}`. Paths are relative to the task file. Strings may use `${NAME}` environment variables, so a task can point at a local checkout without copying it. `PYTHON` and `PYTHON_PREFIX` default to the running interpreter.
+
+The evaluator object defines how candidates are scored.
+
+| Field | Meaning |
+|---|---|
+| `entry` | The command that starts the trusted driver |
+| `files` | The evaluator's files, name to source path. Their digests are recorded and checked at every segment end |
+| `toolchain` | Read-only paths a candidate process and an agent's commands may use, such as a Python or compiler prefix |
+| `check` | A command that must run inside the agent sandbox before a live run starts |
+| `limits` | `time`, `cpu` and `memory` per instance, in seconds and bytes |
+
+The driver reads one JSON object from stdin with `artifact`, `name`, `instances`, `limits`, `sandbox` and `work`. It prints one object with `status`, the aggregate `score` and `feedback`, a list with a `status`, `score` and `feedback` for each instance. The driver computes the score and follows the task's own rule. A failed instance may carry a number, so a task can score it 0 and still take the mean, or assign a penalty. Statuses are ok, wrong_answer, timeout, memory, crash, invalid_output and infrastructure.
+
+Candidates are untrusted. A driver that executes one must do it through the launcher in `sandbox`:
+
+```
+<sandbox...> --root <fresh directory> --report <file> -- <command...>
+```
+
+The child runs in that directory with no network and no access outside it except the toolchain. The launcher enforces the task's limits and writes a report with `status`, times, peak memory and how memory was limited. `examples/squared.py` treats the candidate as inert data and declares no limits. `examples/kernel` runs candidate code. See its README.
+
+Only the public task text, support files and training feedback reach an agent. The scripted optimizer understands feedback objects with an errors vector. For other representations inject a provider through `Run` or use a live backend.
 
 ## Explicit live execution
 
-Live execution uses the saved ChatGPT subscription login from Codex CLI. Run `codex login status` and confirm it reports `Logged in using ChatGPT`. The adapter requires macOS sandbox-exec, file-based Codex authentication and a model in the local Codex catalog. Use a named profile, an explicit model and a token budget. The following commands use shell variables supplied by the operator. Preview is offline.
+Live execution uses the saved ChatGPT subscription login from Codex CLI. Run `codex login status` and confirm it reports `Logged in using ChatGPT`. The adapter requires macOS sandbox-exec, file-based Codex authentication and a model in the local Codex catalog. Use a named profile, an explicit model, a token budget, a reservation and a maximum response. The following commands use shell variables supplied by the operator. Preview is offline.
 
 ```sh
 codex login status
-prismcore preview --live --profile reference --model "$SEARCH_MODEL" --tokens "$SEARCH_TOKENS"
-prismcore run runs/live --live --profile reference --model "$SEARCH_MODEL" --tokens "$SEARCH_TOKENS"
+prismcore preview --live --profile reference --model "$SEARCH_MODEL" --tokens "$SEARCH_TOKENS" \
+  --reserve "$CALL_RESERVE" --max-response "$MAX_RESPONSE"
+prismcore run runs/live --live --profile reference --model "$SEARCH_MODEL" --tokens "$SEARCH_TOKENS" \
+  --reserve "$CALL_RESERVE" --max-response "$MAX_RESPONSE"
 ```
 
 For a single live worker call, use a fresh output path and run the solo profile for one round.
 
 ```sh
-prismcore run runs/live-smoke --live --profile solo --rounds 1 --model "$SEARCH_MODEL" --effort low --tokens "$SEARCH_TOKENS"
+prismcore run runs/live-smoke --live --profile solo --rounds 1 --model "$SEARCH_MODEL" --effort low \
+  --tokens "$SEARCH_TOKENS" --reserve "$CALL_RESERVE" --max-response "$MAX_RESPONSE"
 prismcore audit runs/live-smoke
 ```
 
-Each invocation uses a fresh workspace, separate CLI home and read-only access to the saved login. The adapter checks login status in that environment and forces ChatGPT authentication. The child environment excludes API keys and external token overrides.
+Each call uses a fresh workspace and a separate CLI home beside it. Only the CLI reads the saved login. The adapter checks login status in that environment and forces ChatGPT authentication. The child environment excludes API keys and external token overrides.
 
-The adapter disables shell_tool, web search, integrations and delegation. It pins a private copy of the selected model metadata with direct tool routing and command execution disabled. The CLI may report unified_exec enabled. The offline preflight inspects the actual tool declarations on a loopback-only stand-in with no credentials or task data. It rejects executable tools and tests that the Plan-only question is unavailable in Default mode.
+Direction calls are tool-free. They run inside an outer sandbox that lets only the Codex binary execute, with the shell disabled and a pinned tool-free model entry.
 
-The live call uses an ephemeral read-only Codex session, role-specific JSON schema and JSONL usage. Unexpected tool events invalidate the run. The adapter allows 300 seconds per process and makes zero automatic retries. The report counts input plus output once, with cached input and reasoning recorded as subsets.
+Worker and receiver calls are agents. They run without the outer sandbox and without `--sandbox`. Codex sandboxes each of their commands with the `track` permission profile: read access to the platform minimum and the task's toolchain, write access to the workspace only, no `/tmp` and no network. Code mode stays enabled because current models call the shell through it. Web search, subagents, memories, apps and plugins are off. Repository instruction files, rule files and bundled skills are not loaded.
+
+Before any token is spent, the preflight inspects the tools each path offers on a loopback-only probe with no credentials or task data. It then runs `codex sandbox -P track` with the same profile and checks that a write inside the workspace works, that the CLI home, the saved login and `/tmp` cannot be read, that a loopback connection fails, and that the task's `check` command runs. Any failure stops the run with the reason.
+
+The adapter makes zero automatic retries and has no time limit of its own. Tool calls, commands and file changes are recorded and are never errors. Unknown event types are logged. The report counts input plus output once, with cached input and reasoning recorded as subsets.

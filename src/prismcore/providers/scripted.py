@@ -1,74 +1,67 @@
-"""Deterministic offline provider. Receives a single private request, never a run or evaluator handle."""
+"""Deterministic offline provider. It works on the request's files in a real private directory."""
 
 import random
+import re
+import tempfile
+from pathlib import Path
 from statistics import median
 
 from ..serialization import digest, encode, parse
-from .base import Reply
+from .base import Reply, collect, materialize
+
+FAMILIES = (
+    "coordinate descent",
+    "block updates",
+    "random perturbation",
+    "greedy repair",
+    "sparse edits",
+    "local enumeration",
+    "recombination",
+    "progressive refinement",
+)
 
 
 class Scripted:
-    simulated = True
-    identity = "scripted-v1"
+    """A script is called as script(request, work, cancel). It may return a Reply, or None for the default.
 
-    def __init__(self, seed=17, script=None, compact=False):
+    `work` is the call's private directory, or None for a tool-free call. A script edits the artifact
+    file there, exactly as an agent would.
+    """
+
+    simulated = True
+    identity = "scripted-v2"
+
+    def __init__(self, seed=17, script=None):
         self.seed = seed
         self.script = script
-        self.compact = compact
 
     def call(self, request, cancel):
         if cancel.is_set():
             return Reply(refused=True, error="cancelled")
-        if self.script:
-            return self.script(request, cancel)
-        view = request.view
-        rng = random.Random(digest([self.seed, request.actor, request.round]))
-        if request.role in ("root", "group"):
-            body = self.split(view)
-        elif request.role == "receiver":
-            body = self.receive(view)
-        else:
-            body = self.work(view, request.round, rng)
-            if self.compact:
-                self.compact_edit(view, body)
-        tokens = 100 if request.role != "receiver" else 20
-        return Reply(body, [dict(input=tokens // 2, output=tokens // 2)])
+        if not request.agent:
+            reply = self.script(request, None, cancel) if self.script else None
+            return reply or Reply(self.split(request.prompt), [dict(input=50, output=50)])
+        with tempfile.TemporaryDirectory() as tmp:
+            work = materialize(request, Path(tmp).resolve() / "work")
+            reply = self.script(request, work, cancel) if self.script else None
+            if reply is None and request.role == "receiver":
+                reply = Reply(self.receive(request.prompt, work), [dict(input=10, output=10)])
+            elif reply is None:
+                rng = random.Random(digest([self.seed, request.actor, request.round]))
+                reply = Reply(self.work(request, work, rng), [dict(input=50, output=50)])
+            reply.workspace = reply.workspace or str(work)
+            if request.artifact:
+                reply.artifact, reply.artifact_error = collect(request, work)
+            return reply
 
     @staticmethod
-    def compact_edit(view, body):
-        parent = view["parent"]
-        text = view["artifacts"][parent["artifact"]]
-        artifact = body["artifact"]
-        if artifact == text:
-            return
-        start = 0
-        while start < min(len(text), len(artifact)) and text[start] == artifact[start]:
-            start += 1
-        end = 0
-        while end < min(len(text), len(artifact)) - start and text[-end - 1] == artifact[-end - 1]:
-            end += 1
-        old = text[start : len(text) - end]
-        new = artifact[start : len(artifact) - end]
-        if old and len(old) < len(text) and text.find(old) == text.rfind(old):
-            body["artifact"] = None
-            body["edit"] = dict(parent=parent["id"], replacements=[dict(old=old, new=new)])
-
-    @staticmethod
-    def split(view):
-        families = [
-            "coordinate descent",
-            "block updates",
-            "random perturbation",
-            "greedy repair",
-            "sparse edits",
-            "local enumeration",
-            "recombination",
-            "progressive refinement",
-        ]
-        parent = view.get("direction", {}).get("representation", "candidate")
+    def split(prompt):
+        count = int(re.match(r"Generate (\d+) distinct", prompt)[1])
+        parent = re.search(r"^- Representation: (.*)$", prompt, re.MULTILINE)
+        parent = parent[1] if parent else "candidate"
         rows = []
-        for n in range(view["K"]):
-            method = families[n % len(families)]
+        for n in range(count):
+            method = FAMILIES[n % len(FAMILIES)]
             rows.append(
                 dict(
                     representation=f"{parent} / {method} {n+1}",
@@ -79,36 +72,44 @@ class Scripted:
         return {"directions": rows}
 
     @staticmethod
-    def receive(view):
-        best = view["best"]
+    def code(folder):
+        """The candidate file of a best or offer folder: the one file beside its record."""
+        return next(p for p in sorted(folder.rglob("*")) if p.is_file() and p != folder / "record.json")
+
+    @classmethod
+    def receive(cls, prompt, work):
+        best = cls.code(work / "best").read_text()
+        slots = re.search(r"^Slots: (.*)$", prompt, re.MULTILINE)[1].split(", ")
         rows = []
         combined = False
-        for offer in view["offers"]:
+        for slot in slots:
+            folder = work / "offers" / slot
+            offer = parse((folder / "record.json").read_text())
             action, note = "ignore", None
-            if not combined and offer["artifact"] != best["artifact"] and not offer["seen"]:
+            if not combined and cls.code(folder).read_text() != best and not offer["seen"]:
                 combined = True
                 action = "combine"
                 note = "Transfer the reference coordinate that best reduces the median absolute error."
-            rows.append(dict(slot=offer["slot"], action=action, reason="compare new material", note=note))
+            rows.append(dict(slot=slot, action=action, reason="compare new material", note=note))
         return {"decisions": rows}
 
     @staticmethod
-    def work(view, number, rng):
-        base = view["parent"]
-        text = view["artifacts"][base["artifact"]]
+    def work(request, work, rng):
+        path = work / request.artifact
         try:
-            values = parse(text)
-            errors = [row["feedback"]["errors"] for row in base["feedback"]]
+            values = parse(path.read_text())
+            feedback = parse((work / "context/feedback.json").read_text())["feedback"]
+            errors = [row["feedback"]["errors"] for row in feedback]
             residuals = list(map(median, zip(*errors, strict=True)))
             if not residuals or len(values) != len(residuals):
                 raise ValueError
         except (ValueError, TypeError, KeyError, RecursionError):
-            return dict(artifact=text, edit=None, summary="Keep baseline", change="No numeric feedback")
+            return dict(summary="Keep baseline", change="No numeric feedback")
         axes = list(range(len(values)))
         rng.shuffle(axes)
-        ref = view["reference"]
-        if ref:
-            other = parse(view["artifacts"][ref["artifact"]])
+        reference = work / "reference" / request.artifact
+        if reference.exists():
+            other = parse(reference.read_text())
             axis = max(axes, key=lambda i: abs(residuals[i]) - abs(values[i] + residuals[i] - other[i]))
             if abs(values[axis] + residuals[axis] - other[axis]) < abs(residuals[axis]):
                 values[axis] = other[axis]
@@ -123,4 +124,5 @@ class Scripted:
                 step = -step or 1
             values[axis] += step
             change = f"Adjust coordinate {axis} by {step}"
-        return dict(artifact=encode(values), edit=None, summary=f"Coordinate pass {number}", change=change)
+        path.write_text(encode(values))
+        return dict(summary=f"Coordinate pass {request.round}", change=change)

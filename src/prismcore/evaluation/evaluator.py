@@ -1,7 +1,11 @@
 """The trusted evaluation service and its independent journal."""
 
+import os
+import queue
+import sys
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import asdict
 
 from ..serialization import digest
@@ -10,6 +14,27 @@ from .scoring import Result, checked, failure
 
 def evaluation_key(identity, split, instances, artifact, repeat):
     return digest([identity, split, instances, artifact, repeat])
+
+
+@contextmanager
+def dedicated(count):
+    """Reserve one core per concurrent evaluation and keep the caller's threads off them.
+
+    Yields the reserved cores and a note for the manifest. Where the operating system has no
+    affinity interface, or too few cores, nothing is pinned and the note says so.
+    """
+    if not hasattr(os, "sched_setaffinity"):
+        yield None, f"not pinned: {sys.platform} has no CPU affinity interface"
+        return
+    available = sorted(os.sched_getaffinity(0))
+    if len(available) <= count:
+        yield None, f"not pinned: {len(available)} cores for {count} concurrent evaluations"
+        return
+    os.sched_setaffinity(0, available[:-count])
+    try:
+        yield available[-count:], "dedicated cores"
+    finally:
+        os.sched_setaffinity(0, available)
 
 
 def journal(store):
@@ -42,14 +67,19 @@ def journal(store):
 
 
 class Evaluator:
-    def __init__(self, store, task, scorer, limit, parallel=4, start=0):
+    """Evaluations run on their own pool, separate from agent calls, one per reserved core."""
+
+    def __init__(self, store, task, scorer, limit, parallel=1, start=0, cores=None):
         self.store, self.task, self.scorer, self.limit = store, task, scorer, limit
         self.lock = threading.RLock()
         self.claims, self.results, owners = journal(store)
         self.used = sum(x["charge"] for x in list(self.claims.values())[start:])
         self.cache = {}
         self.tickets = {}
-        self.pool = ThreadPoolExecutor(parallel)
+        self.cores = queue.SimpleQueue()
+        for core in cores or []:
+            self.cores.put(core)
+        self.pool = ThreadPoolExecutor(parallel, initializer=self.pin if cores else None)
         # An interrupted external check is charged once and cannot be silently re-run.
         for key, eid in owners.items():
             if eid not in self.results:
@@ -59,6 +89,10 @@ class Evaluator:
             future = Future()
             future.set_result(self.results[eid])
             self.cache[key] = future
+
+    def pin(self):
+        # A thread's affinity is inherited by the candidate processes it starts.
+        os.sched_setaffinity(0, [self.cores.get()])
 
     def __enter__(self):
         return self
@@ -76,7 +110,10 @@ class Evaluator:
 
     def evaluate(self, eid, artifact, instances):
         try:
-            result = checked(self.scorer.score(artifact, instances), len(instances))
+            result = self.scorer.score(artifact, instances)
+            # Only the evaluator's own digest check may report tampering.
+            if not (isinstance(result, Result) and result.status == "tampered"):
+                result = checked(result, len(instances))
         except Exception as exc:
             result = failure("infrastructure", len(instances), str(exc))
         return self.finish(eid, result)

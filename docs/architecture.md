@@ -8,31 +8,38 @@
 | `config` | Validated configuration, profiles and exchange milestones |
 | `orchestration.search` | Pure search policy: direction tree, exchange schedule, decisions and parent selection |
 | `orchestration.planning` | Call and cost estimates for `preview` |
-| `workers.protocol` | Validation of model responses and output schemas |
-| `workers.worker` | Private views, prompt rendering and the proposal worker |
-| `providers` | The `Reply` contract, the scripted provider and the Codex CLI adapter |
-| `evaluation.task` | Task definition and the demo task |
-| `evaluation.scoring` | Results, result validation and the built-in scorer |
-| `evaluation.evaluator` | Evaluation service with caching, limits and its own journal |
-| `evaluation.external` | Sandboxed adapter for external checkers |
-| `runtime.engine` | Concurrent dispatch, replay, audit, pause and fork |
+| `workers.protocol` | Structural validation of directions and decisions, and output schemas |
+| `workers.worker` | Builds each request: prompt and workspace files for directions, workers and receivers |
+| `providers.base` | The `Request` and `Reply` contract, writing a workspace and collecting the artifact |
+| `providers.scripted` | Deterministic offline provider that edits the artifact file in a workspace |
+| `providers.codex` | Codex CLI adapter: tool-free direction calls, agent calls under a permission profile, preflight |
+| `evaluation.task` | Task definition, task files and the demo task |
+| `evaluation.scoring` | Results, structural result validation and the built-in scorer |
+| `evaluation.evaluator` | Evaluation service with caching, its own concurrency limit, core pinning and its own journal |
+| `evaluation.external` | Runs the task's trusted driver and checks the evaluator's digests |
+| `evaluation.sandbox` | Launcher that runs one untrusted candidate process under the task's limits |
+| `runtime.engine` | Concurrent dispatch, completion-order commits, replay, audit, pause and fork |
 | `runtime.state` | State machine shared by execution and replay, and report generation |
 | `runtime.accounting` | Shared budget and usage estimates |
+| `runtime.access` | Observational audit of recorded commands |
 | `storage` | Append-only, hash-linked logs and content-addressed blobs |
-| `serialization`, `process` | Canonical JSON, digests and subprocess cleanup |
-| `prompts/` | Prompt templates, one per role type |
+| `serialization`, `process` | Canonical JSON, digests and stopping a process with everything it started |
+| `prompts/` | Prompt templates, one per role type, and the isolation instruction |
 
-Search policy does not depend on providers, evaluation or storage. Providers receive one private request and never hold a run or evaluator handle.
+Search policy does not depend on providers, evaluation or storage. Providers receive one private request and never hold a run or evaluator handle. Framework code holds no task-specific limit: limits come from the task, the run configuration or the paper.
 
 ## Run lifecycle
 
 1. `Run` writes a manifest with the configuration, task and identity digests.
-2. Coordinator calls assign one fixed direction to each track. The initial artifact is scored once.
-3. The engine admits work against the shared budget. Workers propose artifacts and the evaluator scores them.
-4. When a milestone is crossed, the current bests are frozen and offered to other tracks. Receivers decide before their next round.
-5. The run stops on completed rounds, an exhausted budget, a pause or an error. Unless paused, the winner is scored on held-out instances when the task provides them, otherwise on the training instances.
+2. Tool-free direction calls assign one fixed direction to each track. The initial artifact is scored once.
+3. The engine admits work against the shared budget. For each worker round `State` builds a request: a prompt and the files of a private workspace. The provider writes the files into a fresh directory, the agent edits the artifact file in place, and the provider reads that file back. The evaluator scores it on its own pool.
+4. When a milestone is crossed, the current bests are frozen and offered to other tracks. Each receiver is an agent whose workspace holds its track's best and one folder per offer. Receivers decide before their next round.
+5. Results are committed as they complete, so one slow track does not delay the others.
+6. The run stops on an exhausted budget, completed rounds when a round count is set, a pause or an error. Unless paused, the winner is scored on held-out instances when the task provides them, otherwise on the training instances.
 
-Every step passes through `State` and is logged with its effect. Replay repeats the same transitions from the log and compares the effects, so an audit makes no provider or evaluator calls.
+Every step passes through `State` and is logged with its effect. A call's start event records its prompt digest and its file manifest as blob digests. Replay repeats the same transitions from the log, rebuilds every request and compares the effects, so an audit makes no provider or evaluator calls.
+
+Each segment ends with two checks. The access audit lists recorded commands that reached outside their workspace. It is a report and changes nothing. The evaluator's files are compared with their recorded digests, and a mismatch is the only thing that invalidates results.
 
 ## Run directory
 
@@ -40,7 +47,7 @@ Every step passes through `State` and is logged with its effect. Replay repeats 
 |---|---|
 | `events` | Ordered, hash-linked state transitions |
 | `journal` | Independent evaluator ledger |
-| `blobs/` | Prompts, views, artifacts and results by digest |
+| `blobs/` | Prompts, workspace files, replies with their tool events, artifacts and results by digest |
 | `report.json` | Deterministic run report |
 | `winner.txt` | Best eligible artifact, if any |
 

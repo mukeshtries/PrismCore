@@ -2,12 +2,11 @@
 
 import argparse
 import sys
-from dataclasses import asdict
 from pathlib import Path
 
 from .config import Config
 from .evaluation.external import External
-from .evaluation.task import Task, demo
+from .evaluation.task import demo, load
 from .orchestration.planning import preview
 from .providers.codex import Codex
 from .providers.scripted import Scripted
@@ -36,9 +35,9 @@ def parser():
         if name == "preview":
             cmd.add_argument("--measured", type=Path, help="use a prior run's role averages")
         if name in ("run", "resume"):
-            cmd.add_argument("--task", type=Path, help="JSON task with optional trusted Python checker")
+            cmd.add_argument("--task", type=Path, help="JSON task, with its evaluator if it has one")
         if name in ("run", "preview"):
-            cmd.add_argument("--profile", choices=["offline", "reference", "lean", "solo"])
+            cmd.add_argument("--profile", choices=["offline", "reference", "solo"])
             for key in ("k", "depth", "seed"):
                 cmd.add_argument("--" + key, type=int)
             cmd.add_argument("--config", type=Path, help="JSON configuration defaults")
@@ -51,8 +50,10 @@ def parser():
         if name in ("run", "preview", "fork", "resume"):
             cmd.add_argument("--schedule", choices=["tokens", "rounds", "off"])
             cmd.add_argument("--levels", type=parse, help="JSON mapping from level to milestones")
-            for key in ("history", "parallel", "context_bytes", "assignment_tokens"):
+            for key in ("parallel", "evaluation_parallel", "assignment_tokens"):
                 cmd.add_argument("--" + key.replace("_", "-"), type=int)
+            for key in ("call_timeout", "grace"):
+                cmd.add_argument("--" + key.replace("_", "-"), type=float, help="seconds")
         if name in ("run", "preview", "fork"):
             for key in ("rounds", "tokens", "wall", "evaluations", "reserve", "max_response", "min_samples"):
                 cmd.add_argument("--" + key.replace("_", "-"), type=int)
@@ -61,6 +62,9 @@ def parser():
             )
             cmd.add_argument("--cost", type=float)
             cmd.add_argument("--hard", action="store_true", help="interrupt active providers on a limit")
+            cmd.add_argument(
+                "--dispatch-order", action="store_true", dest="ordered", help="scripted runs only"
+            )
             cmd.add_argument("--completion-order", action="store_false", dest="ordered")
     return cli
 
@@ -68,10 +72,8 @@ def parser():
 def task_spec(path):
     if path is None:
         return demo(), None
-    data = parse(path.read_text())
-    checker = data.pop("checker", None)
-    task = Task(**data)
-    return task, External(path.parent / checker) if checker else None
+    task, sources = load(path)
+    return task, External(task, sources) if sources else None
 
 
 def configuration(options):
@@ -86,10 +88,13 @@ def configuration(options):
     return Config.profile(name, **settings)
 
 
-def backend(config):
+def backend(config, task):
     if not config.live:
-        return Scripted(config.seed, compact=config.profile_name == "lean")
-    return Codex(config.model, config.effort)
+        return Scripted(config.seed)
+    # The toolchain an agent may read, and the command that proves it runs, come from the task.
+    return Codex(
+        config.model, config.effort, toolchain=task.toolchain, check=(task.evaluator or {}).get("check")
+    )
 
 
 def execute(args):
@@ -113,12 +118,12 @@ def execute(args):
             state = replay(store, incomplete=True, approve=approval)
         if state.cfg.live != options.pop("live", False):
             raise ValueError("resume requires the original mode and explicit live opt-in")
-        config = Config(**(asdict(state.cfg) | options))
+        config = Config(**(state.cfg.record() | options))
         task, scorer = task_spec(task_path) if task_path else (state.task, None)
         if config.live:
             print(encode(preview(config)), file=sys.stderr, flush=True)
         return Run.resume(
-            path, config=config, task=task, scorer=scorer, provider=backend(config), approve=approval
+            path, config=config, task=task, scorer=scorer, provider=backend(config, task), approve=approval
         ).execute()
     measured = options.pop("measured", None)
     config = configuration(options)
@@ -131,7 +136,7 @@ def execute(args):
         )
         return preview(config, roles)
     task, scorer = task_spec(task_path)
-    provider = backend(config)
+    provider = backend(config, task)
     if config.live:
         print(encode(preview(config)), file=sys.stderr, flush=True)
         provider.preflight()

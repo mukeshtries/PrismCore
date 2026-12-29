@@ -1,112 +1,117 @@
-"""Private views, prompt rendering and one-proposal worker policy."""
+"""Private workspaces, prompt rendering and one-proposal worker policy.
 
-from dataclasses import dataclass
+Every request is a pure function of the task and the track's recorded state, so replay rebuilds
+the same prompt and files and compares them with what was stored.
+"""
+
 from importlib.resources import files
 
 from ..orchestration.search import select
+from ..providers.base import Request
 from ..serialization import encode
-from .protocol import proposal
+from .protocol import DIRECTION
 
 PROMPTS = files("prismcore") / "prompts"
-TEMPLATES = {name: (PROMPTS / f"{name}.md").read_text() for name in ("split", "receive", "worker")}
+TEMPLATES = {
+    name: (PROMPTS / f"{name}.md").read_text() for name in ("split", "receive", "worker", "isolation")
+}
+FEEDBACK = "context/feedback.json"
+ATTEMPTS = "context/attempts.jsonl"
 
 
-@dataclass(frozen=True)
-class Request:
-    role: str
-    actor: str
-    round: int
-    view: dict
-    prompt: str
+def describe(direction):
+    if not direction:
+        return "None. The task statement is your only instruction."
+    return "\n".join(f"- {name.capitalize()}: {direction[name]}" for name in DIRECTION)
+
+
+def metadata(c, **extra):
+    return encode(
+        dict(
+            id=c.id,
+            score=c.score,
+            status=c.status,
+            summary=c.summary,
+            change=c.change,
+            direction=c.direction,
+            author=c.author,
+            **extra,
+        )
+    )
 
 
 class Context:
-    def __init__(self, cfg):
-        self.cfg = cfg
-
-    def recent(self, track):
-        rows = track.history[-self.cfg.history :] if self.cfg.history else []
-        return [dict(summary=c.summary, score=c.score, status=c.status, change=c.change) for c in rows]
+    def __init__(self, task):
+        self.task = task
 
     @staticmethod
-    def describe(c, artifacts):
-        key = next((k for k, v in artifacts.items() if v == c.artifact), None)
-        if key is None:
-            key = f"a{len(artifacts)}"
-            artifacts[key] = c.artifact
-        return dict(
-            id=c.id,
-            artifact=key,
-            score=c.score,
-            summary=c.summary,
-            change=c.change,
-            author=c.author,
-            direction=c.direction,
-            status=c.status,
-        )
-
-    def receiver(self, track, batch, metric, tree=None):
-        artifacts = {}
-        best = self.describe(track.best, artifacts)
-        offers = [
-            dict(
-                slot=slot,
-                source=slot,
-                group=tree.group(slot, track.name) if tree else slot,
-                seen=c.artifact in track.seen,
-                **self.describe(c, artifacts),
-            )
-            for slot, c in batch.items()
+    def attempts(track):
+        """Every attempt of the track, oldest first, one JSON object per line."""
+        rows = [
+            dict(id=c.id, author=c.author, score=c.score, status=c.status, summary=c.summary, change=c.change)
+            for c in track.history
         ]
-        return dict(
-            direction=track.direction,
-            metric=metric,
-            best=best,
-            recent=self.recent(track),
-            offers=offers,
-            artifacts=artifacts,
-        )
+        return "".join(encode(row) + "\n" for row in rows)
 
-    def worker(self, public, track, parent, reference, note):
-        artifacts = {}
-        base = self.describe(parent, artifacts)
-        base["feedback"] = parent.feedback
-        ref = self.describe(reference, artifacts) if reference else None
-        return dict(
-            task=public,
-            direction=track.direction,
-            parent=base,
-            recent=self.recent(track),
-            reference=ref,
-            note=note,
-            artifacts=artifacts,
-        )
+    def split(self, role, actor, count, direction=None):
+        parent = f"\n# Parent direction\n\n{describe(direction)}\n" if direction else ""
+        prompt = TEMPLATES["split"].format(K=count, public_task=self.task.public, parent_direction=parent)
+        return Request(role, actor, 0, prompt)
 
-    def render(self, role, view):
-        if role in ("root", "group"):
-            return TEMPLATES["split"].format(
-                K=view["K"],
-                public_task=view["task"],
-                parent_direction_if_any=encode(view["direction"]) if "direction" in view else "",
+    def receiver(self, track, batch, metric):
+        name = self.task.artifact
+        contents = {
+            f"best/{name}": track.best.artifact,
+            "best/record.json": metadata(track.best),
+            ATTEMPTS: self.attempts(track),
+        }
+        for slot, offer in batch.items():
+            contents[f"offers/{slot}/{name}"] = offer.artifact
+            contents[f"offers/{slot}/record.json"] = metadata(
+                offer, slot=slot, seen=offer.artifact in track.seen
             )
-        if role == "receiver":
-            return TEMPLATES["receive"].format(
-                metric_and_fixed_direction=encode({k: view[k] for k in ("metric", "direction")}),
-                local_best_and_progress=encode({k: view[k] for k in ("best", "recent")}),
-                offers_and_artifacts=encode({k: view[k] for k in ("offers", "artifacts")}),
-            )
-        return TEMPLATES["worker"].format(
-            public_task=view["task"],
-            fixed_direction=encode(view["direction"]),
-            parent_and_feedback=encode({"parent": view["parent"], "artifacts": view["artifacts"]}),
-            recent_local_results=encode(view["recent"]),
-            optional_reference_and_note=encode({"reference": view["reference"], "note": view["note"]})
-            if view["reference"]
-            else "",
+        prompt = TEMPLATES["receive"].format(
+            artifact=name,
+            slots=", ".join(batch),
+            metric="lower scores are better" if metric == "min" else "higher scores are better",
+            public_task=self.task.public,
+            direction=describe(track.direction),
+        )
+        return Request(
+            "receiver", track.name, track.round + 1, prompt + TEMPLATES["isolation"], contents, None, True
         )
 
-    def request(self, role, actor, number, view):
-        return Request(role, actor, number, view, self.render(role, view))
+    def worker(self, track, parent, reference, note):
+        name = self.task.artifact
+        contents = dict(self.task.support)
+        contents[name] = parent.artifact
+        contents[FEEDBACK] = encode(
+            dict(id=parent.id, score=parent.score, status=parent.status, feedback=parent.feedback)
+        )
+        contents[ATTEMPTS] = self.attempts(track)
+        workspace = "".join(f"- `{path}`: a public file of the task.\n" for path in sorted(self.task.support))
+        combination = ""
+        if reference:
+            contents[f"reference/{name}"] = reference.artifact
+            contents["reference/record.json"] = metadata(reference)
+            contents["reference/note.md"] = note
+            workspace += (
+                f"- `reference/{name}`, `reference/record.json` and `reference/note.md`: "
+                "a candidate from another track, its record, and what to integrate from it. Read only.\n"
+            )
+            combination = (
+                f"\n# Combination\n\nThis round, integrate from the reference candidate:\n\n{note}\n"
+            )
+        prompt = TEMPLATES["worker"].format(
+            artifact=name,
+            workspace=workspace,
+            public_task=self.task.public,
+            direction=describe(track.direction),
+            combination=combination,
+        )
+        return Request(
+            "worker", track.name, track.round + 1, prompt + TEMPLATES["isolation"], contents, name, True
+        )
 
 
 class Worker:
@@ -115,13 +120,9 @@ class Worker:
     def __init__(self, context):
         self.context = context
 
-    def assignment(self, task, track):
+    def assignment(self, track):
         parent, ref, note = select(track)
-        view = self.context.worker(task, track, parent, ref, note)
-        return self.context.request("worker", track.name, track.round + 1, view), parent, ref
+        return self.context.worker(track, parent, ref, note), parent, ref, note
 
     def generate(self, provider, request, cancel):
         return provider.call(request, cancel)
-
-    def apply(self, result, parent):
-        return proposal(result, parent.id, parent.artifact)

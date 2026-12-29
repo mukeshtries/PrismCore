@@ -5,13 +5,13 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from prismcore.config import Config
-from prismcore.evaluation.evaluator import Evaluator
-from prismcore.evaluation.scoring import Result, Scorer
+from prismcore.evaluation.evaluator import Evaluator, dedicated
+from prismcore.evaluation.scoring import Result, Scorer, checked
 from prismcore.evaluation.task import Task, demo
 from prismcore.runtime.accounting import Budget
 from prismcore.storage import Store
 from tests import FIXTURES
+from tests.support import offline
 
 COST = json.loads((FIXTURES / "costs.json").read_text())
 
@@ -19,7 +19,7 @@ COST = json.loads((FIXTURES / "costs.json").read_text())
 class Accounting(unittest.TestCase):
     def test_usage_trace(self):
         fixture = COST["usage_fixture"]
-        budget = Budget(Config(tokens=fixture["token_limit"]))
+        budget = Budget(offline(tokens=fixture["token_limit"]))
         trace = []
         for row in fixture["calls"]:
             raw = {k: v for k, v in row.items() if k not in ("count", "role")}
@@ -32,7 +32,7 @@ class Accounting(unittest.TestCase):
         self.assertEqual(budget.reported, 0)
 
     def test_missing_partial_and_refusal(self):
-        b = Budget(Config(reserve=300, max_response=70, min_samples=2))
+        b = Budget(offline(reserve=300, max_response=70, min_samples=2))
         self.assertEqual(b.charge("group", [], 2)["tokens"], 300)
         self.assertEqual(b.charge("group", [{"input": 20}], 2)["tokens"], 90)
         self.assertEqual(b.charge("group", [], 2, refused=True)["tokens"], 0)
@@ -44,14 +44,14 @@ class Accounting(unittest.TestCase):
         self.assertEqual(b.simulated, 200)
 
     def test_estimated_charge_advances_clock(self):
-        b = Budget(Config(max_response=100))
+        b = Budget(offline(max_response=100))
         b.charge("worker", [{"output": 10}], 1)
         self.assertEqual(b.tokens, 110)
         self.assertEqual(b.estimated, 110)
         self.assertEqual(b.reported, 0)
 
     def test_multi_turn_and_prices(self):
-        b = Budget(Config(prices={"input": 0.01, "cached_input": 0.002, "output": 0.02}, cost=1))
+        b = Budget(offline(prices={"input": 0.01, "cached_input": 0.002, "output": 0.02}, cost=1))
         charge = b.charge(
             "worker",
             [
@@ -70,13 +70,13 @@ class Accounting(unittest.TestCase):
         self.assertEqual(b.stop, "cost")
 
     def test_invalid_subsets_are_not_trusted(self):
-        b = Budget(Config(max_response=10))
+        b = Budget(offline(max_response=10))
         bad = b.charge("worker", [dict(input=2, output=3, cached_input_subset=6)], 1)
         self.assertEqual(bad["estimated"], 19)
         self.assertEqual(b.simulated, 0)
 
     def test_concurrent_admission(self):
-        b = Budget(Config(tokens=200, reserve=100))
+        b = Budget(offline(tokens=200, reserve=100))
         barrier = threading.Barrier(8)
 
         def admit(key):
@@ -149,6 +149,66 @@ class Evaluation(unittest.TestCase):
             result = ev.submit("a", "x").result()["result"]
             self.assertIsNone(result["score"])
             self.assertEqual(result["status"], "invalid_score")
+
+    def test_the_task_owns_the_scoring_rule(self):
+        def row(status, score):
+            return dict(status=status, score=score, feedback=status)
+
+        # One failed instance out of five, scored 0 by the task, still gives the mean.
+        rows = [row("ok", 1), row("ok", 1), row("timeout", 0), row("ok", 1), row("ok", 1)]
+        mean = checked(Result("ok", 0.8, rows), 5)
+        self.assertEqual((mean.status, mean.score), ("ok", 0.8))
+        # A task may report a failure with a penalty score.
+        penalty = checked(Result("wrong_answer", 295468, [row("wrong_answer", 295468)]), 1)
+        self.assertEqual((penalty.status, penalty.score), ("wrong_answer", 295468))
+        self.assertIsNone(checked(Result("crash", None, [row("crash", None)]), 1).score)
+        for bad in (
+            Result("ok", None, [row("ok", 1)]),
+            Result("ok", 1, [row("ok", None)]),
+            Result("ok", 1, [row("ok", float("nan"))]),
+            Result("passed", 1, [row("ok", 1)]),
+            Result("ok", 1, [row("tampered", 1)]),
+            Result("ok", 1, [row("ok", 1)] * 2),
+            Result("ok", 1, [dict(status="ok", score=1)]),
+        ):
+            self.assertEqual(checked(bad, 1).status, "invalid_score")
+        with Evaluator(
+            self.store, self.task, type("Mean", (), dict(identity="mean", score=lambda *_: mean))(), 100
+        ) as ev:
+            self.assertEqual(ev.submit("a", "x", instances=[1, 2, 3, 4, 5]).result()["result"]["score"], 0.8)
+
+    def test_evaluations_have_their_own_concurrency(self):
+        running, peak, lock = [], [], threading.Lock()
+
+        class Slow:
+            identity = "slow"
+
+            def score(self, artifact, instances):
+                with lock:
+                    running.append(artifact)
+                    peak.append(len(running))
+                threading.Event().wait(0.05)
+                with lock:
+                    running.remove(artifact)
+                return Result("ok", 1, [dict(status="ok", score=1, feedback="") for _ in instances])
+
+        for parallel in (1, 3):
+            peak.clear()
+            with Evaluator(self.store, self.task, Slow(), 1000, parallel) as ev:
+                futures = [ev.submit(f"{parallel}-{n}", f"candidate {parallel} {n}") for n in range(6)]
+                self.assertTrue(all(f.result()["result"]["status"] == "ok" for f in futures))
+            self.assertEqual(max(peak), parallel)
+
+    def test_core_pinning_is_recorded(self):
+        import os
+
+        with dedicated(2) as (cores, note):
+            if hasattr(os, "sched_setaffinity") and len(os.sched_getaffinity(0)) > 2:
+                self.assertEqual((len(cores), note), (2, "dedicated cores"))
+                self.assertFalse(set(cores) & os.sched_getaffinity(0))
+            else:
+                self.assertIsNone(cores)
+                self.assertIn("not pinned", note)
 
     def test_data_only(self):
         path = self.store.path / "forbidden"

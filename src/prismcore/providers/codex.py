@@ -1,7 +1,13 @@
-"""Noninteractive, tool-disabled Codex CLI adapter. No retry path."""
+"""Noninteractive Codex CLI adapter. No retry path.
+
+Direction calls are tool-free and run inside an outer sandbox. Agent calls work in a private
+workspace, where Codex sandboxes each command with the `track` permission profile.
+"""
 
 import os
+import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -9,22 +15,21 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from ..process import kill
 from ..serialization import encode, parse
 from ..workers.protocol import schema
-from .base import Reply
+from .base import Reply, collect, materialize
 
+# What an agent needs: the shell, reached through code mode by current models.
+SHELL = ("shell_tool", "shell_snapshot", "code_mode", "code_mode_only", "code_mode_host")
 DISABLED = (
-    "shell_tool",
-    "shell_snapshot",
+    *SHELL,
     "apps",
     "plugins",
     "multi_agent_v2",
     "multi_agent",
-    "code_mode",
-    "code_mode_only",
-    "code_mode_host",
     "browser_use",
     "computer_use",
     "remote_plugin",
@@ -44,17 +49,56 @@ DISABLED = (
     "enable_request_compression",
     "default_mode_request_user_input",
 )
+AGENT_DISABLED = (*(name for name in DISABLED if name not in SHELL), "memories")
+# What an agent may be offered: code mode, and two notes to a user who is not there.
+AGENT_TOOLS = {"functions": {"exec", "wait", "request_user_input_async", "send_message_to_user_async"}}
+# What code mode may reach. The MCP resource tools list nothing: an agent call configures no server.
+NESTED_TOOLS = {
+    "exec_command",
+    "write_stdin",
+    "apply_patch",
+    "clock__curr_time",
+    "list_mcp_resources",
+    "list_mcp_resource_templates",
+    "read_mcp_resource",
+}
+NESTED = re.compile(r"^### `([^`]+)`", re.M)
 EVENT_FIELDS = (
     "thread.started",
     "turn.started",
     "turn.completed",
     "item.completed",
     "agent_message",
+    "command_execution",
+    "file_change",
     "input_tokens",
     "output_tokens",
     "cached_input_tokens",
     "reasoning_output_tokens",
 )
+REQUIRED_FLAGS = (
+    "--json",
+    "--ephemeral",
+    "--ignore-user-config",
+    "--ignore-rules",
+    "--output-schema",
+    "--skip-git-repo-check",
+    "--sandbox",
+    "--cd",
+    "--no-subagents",
+    "--no-read-memories",
+    "--web-search",
+    "--disable",
+    "--effort",
+    "--model",
+    "--strict-config",
+)
+USAGE = {
+    "input_tokens": "input",
+    "cached_input_tokens": "cached_input_subset",
+    "output_tokens": "output",
+    "reasoning_output_tokens": "reasoning_subset",
+}
 
 
 def check_login(status):
@@ -62,11 +106,11 @@ def check_login(status):
         raise ValueError("live use requires a saved ChatGPT login (codex login status)")
 
 
-def check_features(output):
+def check_features(output, disabled=DISABLED):
     # unified_exec selects the shell implementation. shell_tool gates its availability.
     off = {line.split()[0] for line in output.splitlines() if line.endswith("false")}
-    if not set(DISABLED) <= off:
-        raise ValueError(f"cannot disable required Codex tools: {sorted(set(DISABLED) - off)}")
+    if not set(disabled) <= off:
+        raise ValueError(f"cannot disable required Codex tools: {sorted(set(disabled) - off)}")
 
 
 def check_tools(payload):
@@ -95,11 +139,48 @@ def check_tools(payload):
     return plan_only
 
 
+def check_agent_tools(payload):
+    """An agent gets the shell through code mode and nothing else: no search, subagents, apps or plugins."""
+    if payload.get("tools") or not isinstance(payload.get("input"), list):
+        raise ValueError("Codex exposed unexpected agent tools")
+    exposed, nested = {}, set()
+    for item in payload["input"]:
+        if item.get("type") != "additional_tools":
+            continue
+        for namespace in item["tools"]:
+            if namespace.get("type") != "namespace":
+                raise ValueError(f"Codex exposed an unexpected agent tool: {namespace.get('name')}")
+            for tool in namespace.get("tools", []):
+                exposed.setdefault(namespace.get("name"), set()).add(tool.get("name"))
+                if (namespace.get("name"), tool.get("name")) == ("functions", "exec"):
+                    # Code mode lists the tools a script can call in its own description.
+                    nested.update(NESTED.findall(tool.get("description", "")))
+    extra = {name: sorted(tools - AGENT_TOOLS.get(name, set())) for name, tools in exposed.items()}
+    extra = {name: tools for name, tools in extra.items() if tools or name not in AGENT_TOOLS}
+    if nested - NESTED_TOOLS:
+        extra["code mode"] = sorted(nested - NESTED_TOOLS)
+    if extra:
+        raise ValueError(f"Codex exposed unexpected agent tools: {extra}")
+    if "exec" not in exposed.get("functions", ()) or "exec_command" not in nested:
+        raise ValueError("Codex did not expose the shell to the agent")
+
+
 def parse_events(text):
+    """Read the CLI's JSONL. Tool use is recorded, unknown events are logged, and usage is never judged."""
     reply = Reply(diagnostic=text)
     started = completed = turns_started = 0
     message = None
+    unfinished = {}
+
+    def record(item):
+        event = {key: value for key, value in item.items() if key != "id"}
+        if "aggregated_output" in event:
+            event["output"] = event.pop("aggregated_output")
+        reply.events.append(event)
+
     for line in text.splitlines():
+        if not line.strip():
+            continue
         try:
             event = parse(line)
             kind = event["type"]
@@ -109,63 +190,100 @@ def parse_events(text):
                 turns_started += 1
             elif kind == "turn.completed":
                 completed += 1
-                usage = event["usage"]
-                names = {
-                    "input_tokens": "input",
-                    "cached_input_tokens": "cached_input_subset",
-                    "output_tokens": "output",
-                    "reasoning_output_tokens": "reasoning_subset",
-                }
-                turn = {names[k]: usage[k] for k in names if k in usage}
-                reply.turns.append(turn)
-                if any(type(turn.get(k)) is not int or turn[k] < 0 for k in names.values()):
-                    reply.error = "incomplete usage"
-                elif turn["cached_input_subset"] > turn["input"] or turn["reasoning_subset"] > turn["output"]:
-                    reply.error = "invalid token subsets"
+                usage = event.get("usage")
+                usage = usage if isinstance(usage, dict) else {}
+                reply.turns.append({USAGE[k]: usage[k] for k in USAGE if k in usage})
+            elif kind in ("turn.failed", "error"):
+                reply.error = "turn failed"
             elif kind in ("item.started", "item.updated", "item.completed"):
                 item = event["item"]
-                if kind == "item.completed" and item["type"] == "error" and item.get("severity") == "warning":
-                    continue
-                if item["type"] not in ("reasoning", "agent_message"):
-                    reply.violation = True
-                    reply.error = "unexpected tool or command"
-                elif kind == "item.completed" and item["type"] == "agent_message":
-                    message = item["text"]
+                done = kind == "item.completed"
+                if item["type"] == "agent_message":
+                    message = item["text"] if done else message
+                elif item["type"] == "error":
+                    if item.get("severity") != "warning":
+                        reply.error = "turn failed"
+                elif item["type"] != "reasoning":
+                    # A tool call, command or file change, or an item type this adapter has not seen.
+                    unfinished.pop(item.get("id"), None)
+                    if done:
+                        record(item)
+                    else:
+                        unfinished[item.get("id")] = item
             else:
-                reply.error = "unexpected process event"
+                reply.events.append(dict(type="unknown", event=kind))
         except (KeyError, ValueError, TypeError, RecursionError):
             reply.error = "malformed process output"
+    for item in unfinished.values():
+        record(item)
     if turns_started > completed:
+        # The estimator charges a turn that never reported usage.
         reply.turns.extend({} for _ in range(turns_started - completed))
-        reply.error = "incomplete turn"
-    if started != 1 or completed != turns_started or not completed or not message:
+        reply.error = reply.error or "incomplete turn"
+    if started != 1 or not message:
         reply.error = reply.error or "incomplete process output"
-    if not reply.error:
-        try:
-            reply.body = parse(message)
-        except (ValueError, TypeError, RecursionError):
-            reply.error = "malformed response"
+    try:
+        reply.body = parse(message) if message else None
+    except (ValueError, TypeError, RecursionError):
+        reply.body = None
     return reply
 
 
-def restricted_catalog(home, model):
-    # Pin the installed model, dropping capabilities that would otherwise expose Code Mode.
+def catalog_entry(home, model):
     data = parse((home / "models_cache.json").read_text())
     matches = [m for m in data["models"] if m["slug"] == model]
     if len(matches) != 1:
         raise ValueError("model missing from the saved Codex catalog")
     entry = matches[0]
     entry.update(
+        include_skills_usage_instructions=False,
+        include_plugin_usage_instructions=False,
+        include_apps_usage_instructions=False,
+    )
+    return entry
+
+
+def restricted_catalog(home, model):
+    # Pin the installed model, dropping capabilities that would otherwise expose Code Mode.
+    entry = catalog_entry(home, model)
+    entry.update(
         tool_mode="direct",
         shell_type="disabled",
         apply_patch_tool_type=None,
         experimental_supported_tools=[],
         supports_search_tool=False,
-        include_skills_usage_instructions=False,
-        include_plugin_usage_instructions=False,
-        include_apps_usage_instructions=False,
     )
     return encode({"models": [entry]})
+
+
+def agent_catalog(home, model):
+    # Pin the installed model as it is. An agent keeps its shell.
+    return encode({"models": [catalog_entry(home, model)]})
+
+
+def track_profile(toolchain):
+    """The permission profile Codex applies to each agent command.
+
+    Read access to the platform minimum and the task's toolchain, write access to the workspace
+    only, no shared temporary directory and no network.
+    """
+    entries = ['":minimal"="read"', '":slash_tmp"="none"']
+    entries += [f'{encode(str(path))}="read"' for path in toolchain]
+    entries.append('":workspace_roots"={"."="write"}')
+    return [
+        "-c",
+        "permissions.track.filesystem={" + ",".join(entries) + "}",
+        "-c",
+        "permissions.track.network.enabled=false",
+    ]
+
+
+def loopback(endpoint):
+    """The port of a local stand-in endpoint. Anything else could reach a real model."""
+    url = urlsplit(endpoint)
+    if url.scheme != "http" or url.hostname != "127.0.0.1" or not url.port or url.path != "/v1":
+        raise ValueError("a stand-in endpoint must be http://127.0.0.1:PORT/v1")
+    return url.port
 
 
 def sandbox(binary, root, auth=None, port=None):
@@ -205,6 +323,14 @@ class ToolProbe(BaseHTTPRequestHandler):
             if self.path != "/v1/responses" or self.headers.get("Authorization"):
                 raise ValueError("unexpected preflight request")
             payload = parse(self.rfile.read(int(self.headers["content-length"])))
+            if self.server.agent:
+                # One request shows what an agent is offered. Nothing is generated.
+                self.server.requests += 1
+                if self.server.requests != 1:
+                    raise ValueError("unexpected preflight retry")
+                check_agent_tools(payload)
+                self.server.verified = True
+                return self.send_error(400, "Offline tool check finished")
             if self.server.requests == 1:
                 # The only permitted tool round trip is our own deliberately rejected challenge.
                 call, refused = payload["input"][-2:]
@@ -260,40 +386,59 @@ class ToolProbe(BaseHTTPRequestHandler):
             if self.server.requests != 1 and not (self.server.requests == 2 and plan_only):
                 raise ValueError("unexpected preflight retry")
             self.server.verified = True
-        except (ValueError, KeyError, TypeError, RecursionError, AttributeError):
-            self.server.failed = True
+        except (ValueError, KeyError, TypeError, RecursionError, AttributeError) as problem:
+            self.server.failed = str(problem) or "unexpected preflight request"
         # Terminate the local probe without generating a model result.
         self.send_error(400, "Offline tool check finished")
 
 
 class Codex:
-    simulated = False
+    """`toolchain` and `check` come from the task: read-only paths and a command that must run.
 
-    def __init__(self, model, effort, command=None, timeout=300, standin=False):
+    `endpoint` points the real CLI at a local stand-in Responses server. No login is used and no
+    model is reached, so such a provider counts as simulated.
+    """
+
+    def __init__(self, model, effort, command=None, standin=False, toolchain=(), check=None, endpoint=None):
         self.command = command or [shutil.which("codex") or "codex"]
-        self.model, self.effort, self.timeout = model, effort, timeout
+        self.model, self.effort = model, effort
+        self.toolchain = [str(path) for path in toolchain]
+        self.check = check
+        self.port = loopback(endpoint) if endpoint else None
+        self.simulated = self.port is not None
         self.identity = "codex-cli"
         self.ready = standin
         self.standin = standin
-        self.flags = [arg for feature in DISABLED for arg in ("--disable", feature)]
         self.home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").resolve()
 
-    def env(self, tmp):
-        root = Path(tmp).resolve()
-        if self.standin:
-            return dict(HOME=str(root), CODEX_HOME=str(root), TMPDIR=str(root), PATH="/usr/bin:/bin")
-        for name in ("cli", "work", "tmp"):
-            (root / name).mkdir(mode=0o700, exist_ok=True)
-        # The sandbox cannot query the user's keychain. Use macOS's public CA bundle for TLS.
-        return dict(
-            HOME=str(root),
-            CODEX_HOME=str(root / "cli"),
-            TMPDIR=str(root / "tmp"),
-            PATH="/usr/bin:/bin",
-            SSL_CERT_FILE="/private/etc/ssl/cert.pem",
-        )
+    @staticmethod
+    def flags(features):
+        return [arg for feature in features for arg in ("--disable", feature)]
 
-    def command_line(self, path, catalog=None, port=None):
+    def env(self, root, agent=False):
+        """Private directories for one call. CODEX_HOME always sits outside the workspace."""
+        root = Path(root).resolve()
+        work, home = root / "work", root / "cli"
+        for path in (work, home):
+            path.mkdir(mode=0o700, exist_ok=True)
+        if agent:
+            # Agent commands can write only inside the workspace, so their temporary files live there.
+            scratch = work / ".tmp"
+            folders = [str(Path(p) / "bin") for p in self.toolchain if (Path(p) / "bin").is_dir()]
+            env = dict(HOME=str(work), TMPDIR=str(scratch), PATH=":".join([*folders, "/usr/bin", "/bin"]))
+        else:
+            # The outer sandbox cannot query the user's keychain. Use macOS's public CA bundle for TLS.
+            scratch = root / "tmp"
+            env = dict(
+                HOME=str(root),
+                TMPDIR=str(scratch),
+                PATH="/usr/bin:/bin",
+                SSL_CERT_FILE="/private/etc/ssl/cert.pem",
+            )
+        scratch.mkdir(mode=0o700, exist_ok=True)
+        return dict(env, CODEX_HOME=str(home)), work
+
+    def command_line(self, path, catalog=None, port=None, work=None):
         args = [
             "--no-daemon",
             "exec",
@@ -301,22 +446,32 @@ class Codex:
             "--ephemeral",
             "--skip-git-repo-check",
             "--ignore-user-config",
+            "--ignore-rules",
             "--strict-config",
             "--no-read-memories",
             "--no-subagents",
             "--web-search",
             "disabled",
-            "--sandbox",
-            "read-only",
             "--model",
             self.model,
             "--effort",
             self.effort,
             "--output-schema",
             str(path),
-            *self.flags,
+        ]
+        if work:
+            # No --sandbox here: it would replace the permission profile.
+            args += ["--cd", str(work), *self.flags(AGENT_DISABLED)]
+            args += ["-c", 'default_permissions="track"', *track_profile(self.toolchain)]
+        else:
+            args += ["--sandbox", "read-only", *self.flags(DISABLED)]
+        args += [
             "-c",
             'approval_policy="never"',
+            "-c",
+            "project_doc_max_bytes=0",
+            "-c",
+            "skills.bundled.enabled=false",
             "-c",
             'forced_login_method="chatgpt"',
             "-c",
@@ -325,7 +480,7 @@ class Codex:
         if catalog:
             args += ["-c", f"model_catalog_json={encode(str(catalog))}"]
         if port:
-            # Only used in the network-restricted, credential-free local preflight.
+            # A credential-free local endpoint: the preflight probe or a stand-in server.
             args += [
                 "-c",
                 'model_provider="probe"',
@@ -337,31 +492,27 @@ class Codex:
             args += ["-c", 'model_provider="openai"']
         return [*args, "-"]
 
-    def verify_tools(self):
+    def verify_tools(self, agent=False):
+        """Run the exact command line against a local probe and inspect the tools it offers."""
         with tempfile.TemporaryDirectory() as tmp, HTTPServer(("127.0.0.1", 0), ToolProbe) as server:
             root = Path(tmp).resolve()
-            env = self.env(root)
-            path = root / "work" / "schema.json"
-            path.write_text(encode(schema("root")))
+            env, work = self.env(root, agent)
+            path = root / "schema.json"
+            path.write_text(encode(schema("worker" if agent else "root")))
             catalog = root / "catalog.json"
-            catalog.write_text(self.catalog)
-            server.requests = 0
+            catalog.write_text(self.catalogs[agent])
+            server.requests, server.agent = 0, agent
             server.verified = server.failed = False
             thread = threading.Thread(
                 target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
             )
             thread.start()
             try:
-                cmd = sandbox(self.binary, root, port=server.server_port)
-                cmd += self.command_line(path, catalog, port=server.server_port)
+                port = server.server_port
+                cmd = [str(self.binary)] if agent else sandbox(self.binary, root, port=port)
+                cmd += self.command_line(path, catalog, port, work if agent else None)
                 result = subprocess.run(
-                    cmd,
-                    cwd=path.parent,
-                    env=env,
-                    input="Offline tool check",
-                    capture_output=True,
-                    text=True,
-                    timeout=15,
+                    cmd, cwd=work, env=env, input="Offline tool check", capture_output=True, text=True
                 )
             finally:
                 server.shutdown()
@@ -372,10 +523,64 @@ class Codex:
                 or result.returncode == 0
                 or "turn.failed" not in result.stdout
             ):
-                raise ValueError("could not verify tool-free Codex execution")
+                kind = "agent" if agent else "tool-free"
+                detail = f": {server.failed}" if server.failed else ""
+                raise ValueError(f"could not verify {kind} Codex execution{detail}")
+
+    def verify_profile(self):
+        """Run the `track` profile itself before any token is spent."""
+        with tempfile.TemporaryDirectory() as tmp, socket.socket() as listener:
+            root = Path(tmp).resolve()
+            env, work = self.env(root, agent=True)
+            private = Path(env["CODEX_HOME"]) / "private.txt"
+            private.write_text("private")
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            listener.settimeout(0)
+            connect = ["/usr/bin/nc", "-z", "127.0.0.1", str(listener.getsockname()[1])]
+
+            def connected():
+                try:
+                    listener.accept()[0].close()
+                    return True
+                except BlockingIOError:
+                    return False
+
+            def inside(*command):
+                args = [str(self.binary), "sandbox", "-P", "track", "-C", str(work)]
+                args += [*track_profile(self.toolchain), "--", *command]
+                try:
+                    return subprocess.run(args, cwd=work, env=env, capture_output=True, text=True)
+                except OSError as exc:
+                    raise ValueError("Codex sandbox preflight failed") from exc
+
+            def fail(problem, result=None):
+                detail = f": {(result.stderr or result.stdout).strip()}" if result else ""
+                raise ValueError(f"the track permission profile {problem}{detail}")
+
+            result = inside("/bin/sh", "-c", "echo written > probe.txt && /bin/cat probe.txt")
+            if result.returncode or result.stdout.strip() != "written":
+                fail("cannot write inside the workspace", result)
+            (work / "probe.txt").unlink()
+            # head -c 0 opens a file without reading it, so nothing private is ever printed.
+            hidden = [private] + ([self.auth] if self.port is None else [])
+            for path in hidden:
+                if inside("/usr/bin/head", "-c", "0", str(path)).returncode == 0:
+                    fail(f"can read outside the workspace ({path.name} in the Codex home)")
+            if inside("/bin/ls", "/tmp").returncode == 0:
+                fail("can read the shared /tmp directory")
+            # The same connection must succeed outside the sandbox, or the check below proves nothing.
+            if subprocess.run(connect, capture_output=True).returncode or not connected():
+                raise ValueError("cannot run the network check (/usr/bin/nc)")
+            if inside(*connect).returncode == 0 or connected():
+                fail("allows network connections")
+            if self.check:
+                result = inside(*self.check)
+                if result.returncode:
+                    fail(f"cannot run the task's toolchain ({' '.join(self.check)})", result)
 
     def preflight(self):
-        """Check the saved account, installed CLI and actual tool exposure without a live call."""
+        """Check the saved account, installed CLI, tool exposure and sandbox without a live call."""
         self.ready = False
         binary = Path(self.command[0]).resolve()
         if binary.suffix == ".js":
@@ -385,17 +590,12 @@ class Codex:
                 raise ValueError("cannot identify installed native Codex binary")
             binary = choices[0]
         with tempfile.TemporaryDirectory() as tmp:
+            env, _ = self.env(tmp)
 
             def probe(*args):
                 try:
                     result = subprocess.run(
-                        [str(binary), *args],
-                        cwd=tmp,
-                        env=self.env(tmp),
-                        check=True,
-                        capture_output=True,
-                        text=True,
-                        timeout=10,
+                        [str(binary), *args], cwd=tmp, env=env, check=True, capture_output=True, text=True
                     )
                     return result.stdout
                 except (OSError, subprocess.SubprocessError) as exc:
@@ -403,24 +603,10 @@ class Codex:
 
             version = probe("--version").strip()
             help_text = probe("--no-daemon", "exec", "--help")
-            required = (
-                "--json",
-                "--ephemeral",
-                "--ignore-user-config",
-                "--output-schema",
-                "--skip-git-repo-check",
-                "--sandbox",
-                "--no-subagents",
-                "--no-read-memories",
-                "--web-search",
-                "--disable",
-                "--effort",
-                "--model",
-                "--strict-config",
-            )
-            if not version.startswith("codex-cli ") or not all(flag in help_text for flag in required):
+            if not version.startswith("codex-cli ") or not all(flag in help_text for flag in REQUIRED_FLAGS):
                 raise ValueError("unsupported Codex CLI flags")
-            check_features(probe(*self.flags, "features", "list"))
+            check_features(probe(*self.flags(DISABLED), "features", "list"))
+            check_features(probe(*self.flags(AGENT_DISABLED), "features", "list"), AGENT_DISABLED)
             try:
                 data = binary.read_bytes()
             except OSError as exc:
@@ -429,37 +615,51 @@ class Codex:
                 raise ValueError("unsupported Codex JSONL vocabulary")
             self.binary = binary
             self.auth = self.home / "auth.json"
-            if not self.auth.is_file() or self.auth.is_symlink():
+            if self.port is None and (not self.auth.is_file() or self.auth.is_symlink()):
                 raise ValueError("saved file-based ChatGPT authentication required")
-            self.catalog = restricted_catalog(self.home, self.model)
+            self.catalogs = {
+                False: restricted_catalog(self.home, self.model),
+                True: agent_catalog(self.home, self.model),
+            }
             self.verify_tools()
-            self.session(Path(tmp).resolve())
+            self.verify_tools(agent=True)
+            self.verify_profile()
+            for agent in (False, True):
+                with tempfile.TemporaryDirectory() as session:
+                    self.session(Path(session).resolve(), agent)
             self.identity = version
             self.ready = True
             return version
 
-    def session(self, root):
-        env = self.env(root)
+    def session(self, root, agent):
+        env, work = self.env(root, agent)
         if self.standin:
-            return self.command, env, root, None
-        # Only the CLI reads the saved credential. Its private home is separate from the workspace.
+            return self.command, env, work, None
+        catalog = root / "catalog.json"
+        catalog.write_text(self.catalogs[agent])
+        if self.port is not None:
+            # A local stand-in endpoint. No login is linked or used.
+            return (
+                ([str(self.binary)] if agent else sandbox(self.binary, root, port=self.port)),
+                env,
+                work,
+                catalog,
+            )
+        # Only the CLI reads the saved credential. Its private home is outside the workspace,
+        # where the permission profile gives agent commands no access.
         link = Path(env["CODEX_HOME"]) / "auth.json"
         link.symlink_to(self.auth)
-        cmd = sandbox(self.binary, root, auth=self.auth)
-        work = root / "work"
+        cmd = [str(self.binary)] if agent else sandbox(self.binary, root, auth=self.auth)
         status = subprocess.run(
             [*cmd, "--no-daemon", "-c", 'cli_auth_credentials_store="file"', "login", "status"],
             cwd=work,
             env=env,
             capture_output=True,
             text=True,
-            timeout=10,
         )
         if status.returncode:
             raise ValueError("saved Codex login is unavailable")
         check_login(status.stdout + status.stderr)
-        catalog = root / "catalog.json"
-        catalog.write_text(self.catalog)
         return cmd, env, work, catalog
 
     def call(self, request, cancel):
@@ -468,10 +668,13 @@ class Codex:
         if cancel.is_set():
             return Reply(error="cancelled", refused=True)
         with tempfile.TemporaryDirectory() as tmp:
-            cmd, env, work, catalog = self.session(Path(tmp).resolve())
-            path = work / "schema.json"
+            root = Path(tmp).resolve()
+            cmd, env, work, catalog = self.session(root, request.agent)
+            materialize(request, work)
+            # The output schema stays outside the workspace, where an agent cannot change it.
+            path = root / "schema.json"
             path.write_text(encode(schema(request.role)))
-            args = [*cmd, *self.command_line(path, catalog)]
+            args = [*cmd, *self.command_line(path, catalog, self.port, work if request.agent else None)]
             start = time.monotonic()
             with subprocess.Popen(
                 args,
@@ -490,25 +693,20 @@ class Codex:
                         break
                     except subprocess.TimeoutExpired:
                         payload = None
-                        if cancel.is_set() or time.monotonic() - start >= self.timeout:
+                        # The run decides when a call ends. The adapter has no time limit of its own.
+                        if cancel.is_set():
                             interrupted = True
                             kill(proc)
-                            stdout, stderr = proc.communicate(timeout=1)
+                            stdout, stderr = proc.communicate()
                             break
+                kill(proc)
                 reply = parse_events(stdout.decode(errors="replace"))
                 reply.diagnostic += stderr.decode(errors="replace")
                 reply.duration = time.monotonic() - start
-                if not self.standin and reply.error in ("incomplete usage", "invalid token subsets"):
-                    reply.violation = True
+                reply.workspace = str(work)
                 if interrupted or proc.returncode:
-                    reply.error = "interrupted" if interrupted else "process failed"
-                if (
-                    kill(proc)
-                    or set(work.iterdir()) != {path}
-                    or path.is_symlink()
-                    or not path.is_file()
-                    or path.read_text() != encode(schema(request.role))
-                ):
-                    reply.violation = True
-                    reply.error = "unexpected process or schema change"
+                    reply.error = "interrupted" if interrupted else reply.error or "process failed"
+                if request.artifact:
+                    # Whatever the file holds now is the worker's export, also after an interruption.
+                    reply.artifact, reply.artifact_error = collect(request, work)
                 return reply

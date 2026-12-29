@@ -1,21 +1,22 @@
 # PrismCore
 
-PrismCore is a research framework for evaluator-driven search over candidate artifacts. Independent tracks follow distinct strategies and propose changes, a trusted evaluator scores every proposal, and scheduled exchanges let tracks ignore, adopt or combine each other's results.
+PrismCore is a research framework for evaluator-driven search over candidate artifacts, following Polyphonic Agents (arXiv 2612.30761). Independent tracks follow distinct strategies, each worker is an agent that edits a candidate in its own private workspace, a trusted evaluator scores every candidate, and scheduled exchanges let tracks ignore, adopt or combine each other's results.
 
 It runs locally, has no runtime dependencies and defaults to a deterministic offline provider that makes no model calls.
 
 ## Features
 
 - **Structured exploration.** A direction tree assigns each track a fixed strategy. Tracks run concurrently and share results only at exchange milestones.
-- **Trusted evaluation.** Models never set their own scores. Held-out data stays outside model views, and external checkers run in a sandbox.
-- **Shared accounting.** Every role draws on one budget covering tokens, wall time, evaluations and optional cost. Reported, estimated and simulated usage are kept separate.
+- **Private workspaces.** Workers and receiving orchestrators are agents with tools. Each call gets a fresh directory holding exactly the files it may see. Only direction generation is a tool-free call.
+- **Trusted evaluation.** The task defines its evaluator and its limits. A trusted driver computes every score and runs untrusted candidates in a sandboxed child process. Held-out data stays outside every workspace.
+- **Shared accounting.** Every role draws on one budget covering tokens, wall time, evaluations and optional cost. A run ends when its budget is spent. Reported, estimated and simulated usage are kept separate.
 - **Reproducible runs.** Each run is an append-only, hash-linked log that can be audited, paused, resumed and forked.
 - **Replaceable parts.** The provider, evaluator, worker and clock are injected.
 
 ## Requirements
 
 - Python 3.11 or later on a POSIX system
-- macOS for external checkers and live execution, which rely on `sandbox-exec`
+- macOS for tasks with their own evaluator and for live execution, which rely on `sandbox-exec`
 - Codex CLI with a saved ChatGPT login, for live execution only
 
 ## Installation
@@ -38,11 +39,14 @@ prismcore audit runs/demo
 prismcore report runs/demo
 ```
 
-Run a custom task with its own checker (macOS):
+Run the reference topology on a token budget, and a custom task with its own evaluator (macOS):
 
 ```sh
-prismcore run runs/squared --task examples/task.json --profile solo
+prismcore run runs/reference --profile reference --tokens 20000
+prismcore run runs/squared --task examples/task.json --profile solo --rounds 3
 ```
+
+`examples/kernel` scores executable candidates against a local checkout of a public performance task. See [its README](examples/kernel/README.md).
 
 Each run needs a new output directory. Runs contain task and evaluator records, so keep them private. `runs/` is ignored by Git.
 
@@ -63,12 +67,11 @@ Use `prismcore <command> --help` for all options.
 
 | Profile | Topology | Use |
 |---|---|---|
-| `offline` | 9 tracks by default, configurable | Development and testing with the scripted provider |
-| `reference` | 9 tracks, high effort | The complete search behavior |
-| `lean` | 4 tracks, short history, compact edits | Smaller searches |
-| `solo` | 1 track, no exchange | Small tasks |
+| `offline` | 9 tracks by default, configurable | The demo: three rounds and a small budget with the scripted provider |
+| `reference` | 9 tracks, high effort, 24 hour ceiling | The complete search behavior. Needs a token budget |
+| `solo` | 1 track, no exchange | Small tasks. Needs a bound such as `--rounds` |
 
-Live model calls happen only with `--live`, a named profile, an explicit model and a token budget. See [live execution](docs/usage.md#explicit-live-execution) before enabling them.
+Live model calls happen only with `--live`, a named profile, an explicit model, a token budget, a reservation and a maximum response. See [live execution](docs/usage.md#explicit-live-execution) before enabling them.
 
 ## Documentation
 
@@ -85,4 +88,10 @@ ruff check .
 ruff format --check .
 ```
 
-The test suite is offline and makes no model calls. Its process isolation tests require macOS.
+The test suite is offline and makes no model calls. Some tests are skipped unless their requirement is met:
+
+| Tests | Requirement |
+|---|---|
+| Sandboxed candidate processes | macOS, and a shell that is not itself sandboxed |
+| Real Codex CLI against a local stand-in server | Codex CLI installed with its saved model catalog. No login is used |
+| Kernel example | `KERNEL_TAKEHOME` set to a local checkout |

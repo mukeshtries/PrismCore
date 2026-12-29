@@ -1,25 +1,26 @@
 """Concurrent dispatch, durable transitions, recovery and read-only audit."""
 
+import queue
 import shutil
 import sys
 import threading
 import time
 import uuid
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor, wait
 from copy import deepcopy
 from dataclasses import asdict
 from importlib.resources import files
 from pathlib import Path
 
 from ..config import Config
-from ..evaluation.evaluator import Evaluator, journal
+from ..evaluation.evaluator import Evaluator, dedicated, journal
 from ..evaluation.scoring import Scorer
 from ..orchestration.planning import preview
 from ..providers.base import Reply
 from ..providers.scripted import Scripted
 from ..serialization import digest, encode, parse
 from ..storage import Store
-from ..workers.worker import TEMPLATES, Context, Worker
+from ..workers.worker import TEMPLATES
 from .state import State
 
 # Sources whose contents identify the search method. A run replays only against matching digests.
@@ -40,7 +41,9 @@ METHODS = {
     "scoring": "evaluation/scoring.py",
     "evaluator": "evaluation/evaluator.py",
     "external": "evaluation/external.py",
+    "sandbox": "evaluation/sandbox.py",
     "accounting": "runtime/accounting.py",
+    "access": "runtime/access.py",
     "state": "runtime/state.py",
     "runtime": "runtime/engine.py",
 }
@@ -99,8 +102,8 @@ def replay(store, *, incomplete=False, worker=None, approve=None):
             raise ValueError("unrelated evaluator journal entry")
     elif outstanding or state.active or state.pending or not state.stop:
         raise ValueError("incomplete wake or inconsistent evaluation ledger")
-    if state.violations:
-        raise ValueError(f"isolation violations: {state.violations}")
+    if state.tampered:
+        raise ValueError("the evaluator changed during the run")
     if state.runtime != runtime and not (incomplete and state.stop == "paused" and approve):
         raise ValueError("runtime change requires explicit approval")
     return state
@@ -139,8 +142,8 @@ def fork(path, destination, **changes):
         state = replay(parent)
         if any(t.busy or t.pair for t in state.tracks.values()):
             raise ValueError("unconsumed assignment or pairing")
-        cfg = Config(**(asdict(state.cfg) | changes))
-        args = dict(config=asdict(cfg), approval="fork", fork=True)
+        cfg = Config(**(state.cfg.record() | changes))
+        args = dict(config=cfg.record(), approval="fork", fork=True)
         effect = state.reconfigure(**args)
         child = Store(destination, create=True)
         for name in ("events", "journal"):
@@ -184,18 +187,20 @@ class Run:
     ):
         self.store = Store(path, create=not resume)
         self.cfg, self.task = config, task
-        self.provider = provider or Scripted(config.seed, compact=config.profile_name == "lean")
+        self.provider = provider or Scripted(config.seed)
         self.scorer = scorer or Scorer(task)
-        self.worker = worker or Worker(Context(config))
+        self.worker = worker
         self.clock = clock or (time.monotonic if config.live else None)
         self.pause_when = pause_when
         self.resuming = resume
         self.approve = approve
         self.mutex = threading.RLock()
         self.cancellations = {}
+        self.started = {}
         self.pause_time = None
         self.paused = False
         self.jobs = {}
+        self.finished = queue.SimpleQueue()
         self.state = None
 
     @classmethod
@@ -241,7 +246,7 @@ class Run:
             if state.stop:
                 self.event(
                     "reconfigure",
-                    config=asdict(self.cfg),
+                    config=self.cfg.record(),
                     approval=self.approve,
                     fork=False,
                     provider=self.provider.identity,
@@ -250,20 +255,16 @@ class Run:
         else:
             header = dict(
                 run_id=uuid.uuid4().hex,
-                config=asdict(self.cfg),
+                config=self.cfg.record(),
                 task=asdict(self.task),
                 identity=identity(),
                 provider=self.provider.identity,
                 evaluator=self.scorer.identity,
                 preview=preview(self.cfg),
-                limits=dict(
-                    max_artifact_bytes=65536,
-                    max_tracks=256,
-                    assignment_rounds=1,
-                    provider_retries=0,
-                    private_artifacts="inline",
-                    scheduling="ordered" if self.cfg.ordered else "completion",
+                evaluation=dict(
+                    parallel=self.cfg.evaluation_parallel, cores=self.cores, pinning=self.pinning
                 ),
+                commits="dispatch order" if self.cfg.ordered else "completion order",
             )
             self.store.append("manifest", header)
             self.state = State(self.store, header, self.worker)
@@ -276,23 +277,31 @@ class Run:
     def poll(self):
         if (self.store.path / "pause").exists():
             self.paused = True
-        if self.clock and self.elapsed() >= self.cfg.wall:
+        now = time.monotonic()
+        # An agent call has no time limit of its own. It ends with the run's wall time.
+        spent = bool(self.clock) and self.elapsed() >= self.cfg.wall
+        if spent:
             self.state.budget.elapsed = self.elapsed()
         if self.paused and self.pause_time is None:
-            self.pause_time = time.monotonic()
+            self.pause_time = now
         if (
-            (self.cfg.hard and self.state.budget.stop)
-            or self.state.error == "isolation"
-            or (self.pause_time is not None and time.monotonic() - self.pause_time >= 0.25)
+            spent
+            or (self.cfg.hard and self.state.budget.stop)
+            or self.state.error == "evaluator"
+            or (self.pause_time is not None and now - self.pause_time >= self.cfg.grace)
         ):
             for cancel in self.cancellations.values():
                 cancel.set()
+        if self.cfg.call_timeout is not None:
+            for key, cancel in self.cancellations.items():
+                if now - self.started[key] >= self.cfg.call_timeout:
+                    cancel.set()
 
     def call(self, request, cancel):
         try:
             request = deepcopy(request)
             result = (
-                self.worker.generate(self.provider, request, cancel)
+                self.state.worker.generate(self.provider, request, cancel)
                 if request.role == "worker"
                 else self.provider.call(request, cancel)
             )
@@ -302,8 +311,13 @@ class Run:
             return Reply(error="provider failure", diagnostic=str(exc))
 
     def submit(self, eid, artifact, split="training", repeat=None):
-        future = self.evaluator.submit(eid, artifact, split, repeat=repeat)
-        self.jobs[future] = ("settle", eid)
+        self.watch(self.evaluator.submit(eid, artifact, split, repeat=repeat), ("settle", eid))
+
+    def watch(self, future, job):
+        self.jobs[future] = job
+        if not self.cfg.ordered:
+            # Results are committed in the order they complete, so no track waits for another.
+            future.add_done_callback(self.finished.put)
 
     def settle(self, eid):
         self.event("settle", eid=eid, entry=digest(self.evaluator.results[eid]))
@@ -322,7 +336,8 @@ class Run:
             self.submit("initial", self.task.initial)
             return
         for role, actor in s.ready():
-            if len(self.jobs) >= self.cfg.parallel or self.paused:
+            # Agent calls have their own limit. Evaluations in flight never hold a track back.
+            if len(s.active) >= self.agents or self.paused:
                 break
             key = s.budget.calls + len(s.active) + 1
             key = f"{s.segment}-{key}"
@@ -333,7 +348,8 @@ class Run:
                 break
             request = s.active[key][0]
             self.cancellations[key] = threading.Event()
-            self.jobs[pool.submit(self.call, request, self.cancellations[key])] = ("reply", key)
+            self.started[key] = time.monotonic()
+            self.watch(pool.submit(self.call, request, self.cancellations[key]), ("reply", key))
 
     def drain_one(self):
         if self.cfg.ordered:
@@ -341,15 +357,16 @@ class Run:
             if not wait([future], timeout=0.05).done:
                 return
         else:
-            done = wait(self.jobs, timeout=0.05, return_when=FIRST_COMPLETED).done
-            if not done:
+            try:
+                future = self.finished.get(timeout=0.05)
+            except queue.Empty:
                 return
-            future = next(iter(done))
         op, key = self.jobs.pop(future)
         result = future.result()
         if op == "reply":
             self.receive(key, result)
             self.cancellations.pop(key)
+            self.started.pop(key)
         else:
             self.settle(key)
 
@@ -365,7 +382,7 @@ class Run:
     def finish(self):
         s = self.state
         reason = s.error or s.budget.stop or ("paused" if self.paused else "rounds")
-        if reason != "paused" and s.best and not s.violations:
+        if reason != "paused" and s.best and not s.tampered:
             split = "heldout" if s.task.heldout else "training"
             for n in range(len(s.final), s.task.repeats):
                 eid = f"final-{s.segment}-{n}"
@@ -376,7 +393,7 @@ class Run:
                     reason = s.error
                     break
         if hasattr(self.scorer, "intact") and not self.scorer.intact():
-            reason = "isolation"
+            reason = "evaluator"
         self.event("boundary", reason=reason, elapsed=self.elapsed())
         (self.store.path / "pause").unlink(missing_ok=True)
         report = s.report()
@@ -384,16 +401,24 @@ class Run:
         return report
 
     def execute(self):
-        with self.store.lock():
+        with self.store.lock(), dedicated(self.cfg.evaluation_parallel) as (cores, pinning):
+            self.cores, self.pinning = cores, pinning
             self.open()
             s = self.state
+            self.agents = self.cfg.parallel or len(s.tree.leaves)
             self.start_time = self.clock() - s.budget.elapsed if self.clock else 0
             start = len(s.evaluations) - len(s.eval_ids)
             with Evaluator(
-                self.store, self.task, self.scorer, self.cfg.evaluations, self.cfg.parallel, start
+                self.store,
+                self.task,
+                self.scorer,
+                self.cfg.evaluations,
+                self.cfg.evaluation_parallel,
+                start,
+                cores,
             ) as ev:
                 self.evaluator = ev
-                with ThreadPoolExecutor(self.cfg.parallel) as pool:
+                with ThreadPoolExecutor(self.agents) as pool:
                     self.recover()
                     while True:
                         self.poll()

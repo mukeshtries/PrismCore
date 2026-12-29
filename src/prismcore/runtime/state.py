@@ -9,8 +9,9 @@ from ..evaluation.task import Task
 from ..orchestration.search import Candidate, Schedule, Track, Tree, better, decide
 from ..providers.base import Reply
 from ..serialization import digest
-from ..workers.protocol import directions, line
+from ..workers.protocol import directions, text
 from ..workers.worker import Context, Worker
+from . import access
 from .accounting import Budget
 
 ROLES = ("root", "group", "worker", "receiver")
@@ -43,7 +44,7 @@ class State:
         self.cfg = Config(**header["config"])
         self.tree = Tree(self.cfg)
         self.schedule = Schedule(self.tree, self.metric)
-        self.worker = worker or Worker(Context(self.cfg))
+        self.worker = worker or Worker(Context(self.task))
         self.directions = {}
         self.tracks = {}
         self.active = {}
@@ -55,12 +56,15 @@ class State:
         self.events = []
         self.stop = None
         self.error = None
-        self.context_bytes = 0
+        self.tampered = False
         self.inherited = None
         self.segment = 0
         self.evaluations = {}
         self.final = []
         self.finished = False
+        self.commands = []
+        self.access = []
+        self.tools = {}
         self.reset_accounting()
 
     def reset_accounting(self):
@@ -72,13 +76,16 @@ class State:
         self.adoptions = self.refused = self.overruns = 0
         self.eval_ids = set()
         self.unique = set()
-        self.violations = []
         self.segment += 1
 
     def blob(self, data):
         if self.replay:
             key = digest(data)
-            if self.store.get(key) != data:
+            try:
+                stored = self.store.get(key)
+            except OSError:
+                stored = None
+            if stored != data:
                 raise ValueError("replay blob mismatch")
             return key
         return self.store.put(data)
@@ -134,37 +141,25 @@ class State:
         parent = ref = batch = node = time = None
         if role in ("root", "group"):
             node = self.next_node()
-            view = {"task": self.task.public, "K": self.cfg.k}
-            if node:
-                view["direction"] = self.directions[node]
-            request = context.request(role, actor, 0, view)
+            request = context.split(role, actor, self.cfg.k, self.directions[node] if node else None)
         else:
             t = self.tracks[actor]
             if role == "receiver":
-                time, batch = t.queue[0]
-                view = context.receiver(t, batch, self.metric, self.tree)
-                request = context.request(role, actor, t.round + 1, view)
-            else:
-                request, parent, ref = self.worker.assignment(self.task.public, t)
-        size = len(request.prompt.encode())
-        if size > self.cfg.context_bytes:
-            self.context_bytes = size
-            self.error = "context"
-            self.budget.active.remove(call)
-            if ref:
-                self.tracks[actor].pair = (parent, ref, request.view["note"])
-            return dict(status="context", size=size)
-        if role in ("worker", "receiver"):
-            t.busy = True
-            if batch:
-                t.queue.pop(0)
+                time, batch = t.queue.pop(0)
+                request = context.receiver(t, batch, self.metric)
                 t.served = True
                 self.offer_slots += len(batch)
+            else:
+                request, parent, ref, _ = self.worker.assignment(t)
+            t.busy = True
         self.active[call] = (request, parent, ref, batch, node, time)
+        # The manifest lets replay rebuild this request and compare every file with what was stored.
         return dict(
             status="started",
-            view=self.blob(request.view),
             prompt=self.blob(request.prompt),
+            files={path: self.blob(content) for path, content in sorted(request.files.items())},
+            artifact=request.artifact,
+            agent=request.agent,
             role=role,
             actor=actor,
             round=request.round,
@@ -200,6 +195,33 @@ class State:
                 row[key] += charge[key] or 0
         return charge
 
+    def observe(self, call, request, result):
+        """Tool use is normal. Keep it for the report and for the access audit."""
+        for event in result.events:
+            kind = event.get("type") if isinstance(event, dict) else None
+            kind = kind if isinstance(kind, str) else "unknown"
+            self.tools[kind] = self.tools.get(kind, 0) + 1
+        events = [event for event in result.events if isinstance(event, dict)]
+        self.commands.append(
+            dict(call=call, actor=request.actor, role=request.role, workspace=result.workspace, events=events)
+        )
+
+    def proposal(self, request, parent, result):
+        """The candidate a worker left behind, or the exact reason there is none to evaluate."""
+        if result.refused:
+            return None, result.error or "the call was refused"
+        if result.artifact is None:
+            return None, result.artifact_error or result.error or "no artifact was collected"
+        if result.error and result.artifact == parent.artifact:
+            return None, f"{result.error}, and {request.artifact} was left unchanged"
+        if not self.task.fits(result.artifact):
+            size = len(result.artifact.encode())
+            return (
+                None,
+                f"{request.artifact} is {size} bytes, over the task's limit of {self.task.artifact_bytes}",
+            )
+        return result.artifact, None
+
     def reply(self, call, response, elapsed):
         request, parent, ref, batch, node, time = self.active.pop(call)
         result = Reply(**response)
@@ -207,62 +229,56 @@ class State:
             raise ValueError("invalid clock")
         self.budget.elapsed = elapsed
         charge = self.charge(call, request, result)
+        self.observe(call, request, result)
         role, actor = request.role, request.actor
         effect = dict(charge=charge, triggered=self.cross(), status="ok")
-        if result.violation:
-            self.violations.append(call)
-            self.error = "isolation"
-        try:
-            if result.error or result.refused:
-                raise ValueError("provider failed")
-            if role in ("root", "group"):
+        failed = result.error or result.refused
+        if role in ("root", "group"):
+            try:
+                if failed:
+                    raise ValueError(result.error or "the call was refused")
                 rows = directions(result.body, self.cfg.k)
                 self.directions.update({node + (i,): row for i, row in enumerate(rows)})
                 effect["directions"] = rows
-            elif role == "receiver":
-                track = self.tracks[actor]
-                outcome = decide(track, batch, result.body, self.metric)
-                self.adoptions += sum(row["action"] == "adopt" for row in result.body["decisions"])
-                effect["status"] = outcome
-            else:
-                artifact = self.worker.apply(result.body, parent)
-                if self.cfg.hard and self.budget.stop:
-                    raise ValueError("hard limit")
-                eid = f"proposal-{call}"
-                self.pending[eid] = (artifact, request, parent, ref, result.body, charge["tokens"])
-                effect.update(evaluation=eid, artifact=self.blob(artifact))
-        except (ValueError, TypeError, KeyError, RecursionError):
-            effect["status"] = "provider_error" if result.error or result.refused else "protocol_error"
-            if role in ("root", "group"):
+            except ValueError as problem:
+                effect.update(status="provider_error" if failed else "protocol_error", reason=str(problem))
                 self.error = self.error or "invalid_direction"
-            elif role == "worker":
-                effect["stop"] = self.record(
-                    request,
-                    parent,
-                    ref,
-                    None,
-                    None,
-                    effect["status"],
-                    "Failed proposal",
-                    "Check output format and edit base",
-                    [],
-                    None,
-                    charge["tokens"],
-                )
-        if role == "receiver":
+        elif role == "receiver":
             track = self.tracks[actor]
+            try:
+                if failed:
+                    raise ValueError(result.error or "the call was refused")
+                effect["status"] = decide(track, batch, result.body, self.metric)
+                self.adoptions += sum(row["action"] == "adopt" for row in result.body["decisions"])
+            except ValueError as problem:
+                effect.update(status="provider_error" if failed else "protocol_error", reason=str(problem))
             track.busy = False
+            applied = effect["status"] in ("combine", "applied", "redundant")
             self.decisions.append(
                 dict(
                     track=actor,
                     round=request.round,
                     time=time,
                     status=effect["status"],
-                    actions=result.body["decisions"]
-                    if effect["status"] in ("combine", "applied", "redundant")
-                    else [],
+                    reason=effect.get("reason"),
+                    actions=result.body["decisions"] if applied else [],
                 )
             )
+        else:
+            artifact, reason = self.proposal(request, parent, result)
+            body = result.body if isinstance(result.body, dict) else {}
+            if reason is None:
+                eid = f"proposal-{call}"
+                notes = text(body.get("summary")), text(body.get("change"))
+                self.pending[eid] = (artifact, request, parent, ref, notes, charge["tokens"])
+                effect.update(evaluation=eid, artifact=self.blob(artifact))
+            else:
+                # The reason becomes the attempt's summary, so the next round's worker reads it.
+                status = "provider_error" if failed else "protocol_error"
+                effect.update(status=status, reason=reason)
+                effect["stop"] = self.record(
+                    request, parent, ref, None, None, status, reason, "", [], None, charge["tokens"]
+                )
         return effect
 
     def record(self, req, parent, ref, code, score, status, summary, change, feedback, eid, tokens):
@@ -307,7 +323,7 @@ class State:
         )
         row["global"] = global_gain
         self.trace.append(row)
-        over = tokens > self.cfg.assignment_tokens
+        over = self.cfg.assignment_tokens is not None and tokens > self.cfg.assignment_tokens
         self.overruns += int(over)
         return dict(
             reason="allowance" if over else status,
@@ -332,7 +348,7 @@ class State:
                 raise ValueError("invalid final repeat")
             artifact = self.best.artifact
         else:
-            artifact, req, parent, ref, body, tokens = self.pending.pop(eid)
+            artifact, req, parent, ref, notes, tokens = self.pending.pop(eid)
         final = eid.startswith("final-")
         split = "heldout" if final and self.task.heldout else "training"
         instances = self.task.instances(split)
@@ -356,10 +372,10 @@ class State:
         self.cache_hits += int(entry["hit"])
         data = entry["result"]
         status, score, feedback = data["status"], data["score"], data["feedback"]
-        if status == "isolation":
-            self.violations.append(eid)
-            self.error = "isolation"
-        if not entry["hit"] and not entry["charge"] and not self.violations:
+        if status == "tampered":
+            self.tampered = True
+            self.error = "evaluator"
+        if not entry["hit"] and not entry["charge"] and not self.tampered:
             self.error = "evaluations"
         effect = dict(
             evaluation=eid,
@@ -387,7 +403,7 @@ class State:
             self.candidates[c.id] = c
             self.best = c if score is not None else None
             for name, path in self.tree.paths.items():
-                direction = self.directions[path] if path else {"instruction": self.task.public}
+                direction = self.directions[path] if path else {}
                 self.tracks[name] = Track(name, direction, c)
             effect["triggered"] = self.cross()
         else:
@@ -400,8 +416,7 @@ class State:
                 artifact,
                 score,
                 status,
-                line(body["summary"]),
-                line(body["change"]),
+                *notes,
                 feedback,
                 eid,
                 tokens,
@@ -428,20 +443,25 @@ class State:
         if elapsed < self.budget.elapsed or not isfinite(elapsed):
             raise ValueError("invalid clock")
         self.budget.elapsed = elapsed
-        if reason == "isolation" and not self.violations:
-            self.violations.append("evaluator digest")
+        # Only a changed evaluator invalidates results.
+        self.tampered = self.tampered or reason == "evaluator"
         self.stop = reason
         self.finished = reason != "paused"
+        # The access audit is observational. Its findings are reported and change nothing else.
+        findings = access.audit(self.commands, self.task.toolchain)
+        self.commands = []
+        self.access += findings
         return dict(
             reason=reason,
-            winner=self.best.id if self.best and not self.violations else None,
+            winner=self.best.id if self.best and not self.tampered else None,
             unserved={t.name: [m for m, _ in t.queue] for t in self.tracks.values() if t.queue},
+            access=findings,
         )
 
     def reconfigure(self, config, approval, fork=False, provider=None, runtime=None):
         cfg = Config(**config)
-        old = asdict(self.cfg)
-        diff = {k for k, v in asdict(cfg).items() if old[k] != v}
+        old = self.cfg.record()
+        diff = {k for k, v in cfg.record().items() if old[k] != v}
         if diff & {"k", "depth", "seed", "live", "profile_name"}:
             raise ValueError("incompatible search identity")
         if provider is not None and provider != self.provider:
@@ -479,7 +499,6 @@ class State:
             self.runtime = runtime
         self.tree = Tree(cfg)
         self.budget.cfg = cfg
-        self.worker.context.cfg = cfg
         if fork or diff & {"schedule", "levels"}:
             self.schedule = Schedule(self.tree, self.metric)
             self.schedule.offset = min((t.round for t in self.tracks.values()), default=0)
@@ -503,7 +522,7 @@ class State:
 
     def report(self):
         winner = None
-        if self.best and not self.violations:
+        if self.best and not self.tampered:
             winner = asdict(self.best)
             winner.pop("feedback")
             ancestors = {}
@@ -545,7 +564,9 @@ class State:
             refused_operations=self.refused,
             assignment_overruns=self.overruns,
             failed_attempts=sum(x["score"] is None for x in self.trace),
-            context_bytes=self.context_bytes,
-            violations=self.violations,
+            tool_events=self.tools,
+            access_audit=self.access,
+            evaluator_tampered=self.tampered,
+            evaluation=self.header["evaluation"],
             unserved={t.name: [time for time, _ in t.queue] for t in self.tracks.values() if t.queue},
         )

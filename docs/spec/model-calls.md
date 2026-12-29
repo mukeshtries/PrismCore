@@ -1,42 +1,69 @@
 # Model calls and token control
 
+Follows Polyphonic Agents (arXiv 2612.30761), Sections 4 and A.3 and Appendix D and E. Where this file and the paper disagree, the paper wins.
+
 ## Profiles
 
 | Profile | Scope |
 |---|---|
 | reference | K=3, L=2, fixed directions and both exchange schedules. Same configured model, high reasoning effort for every role, 24 h ceiling. Require an explicit live token budget. |
-| solo | Optional low-cost path for small tasks. One worker with the task as its instruction, no direction generator or exchange. |
-| lean | Optional smaller search. K=2, L=2, same decision rules, short local history and compact edits. Make effort configurable. |
-| offline | Scripted provider and deterministic clock. Can exercise any topology. No network or billable model calls. |
+| solo | One worker with the task as its instruction, no direction generator or exchange. |
+| offline | The demo. Scripted provider and deterministic clock. Can exercise any topology. No network or billable model calls. It alone sets a small budget: three rounds, 10,000 tokens, 10,000 evaluations and dispatch-order commits. |
 
-Default CLI execution to offline. Keep live profile selection explicit. Do not shrink a reference run silently. Label implementation choices and profile differences in the manifest. Provide migration-off and round-based schedule switches for controlled comparisons.
+Default CLI execution to offline. Keep live profile selection explicit. Do not shrink a reference run silently. No other profile carries a default budget or round count. A live run must state its reservation and maximum response. A scripted run takes the scripted provider's own, 256 and 128 tokens. Provide migration-off and round-based schedule switches for controlled comparisons.
+
+## Roles
+
+| Role | Kind | Input | Output |
+|---|---|---|---|
+| root, group | One tool-free call | Public task, K and the assigned direction if any | K directions with representation, construction and improvement |
+| worker | Agent in a private workspace | Prompt with task and direction. Workspace with the starting candidate, its feedback, support files, the track's attempts and an optional reference | The edited artifact file, plus a final message with summary and change |
+| receiver | Agent in a private workspace | Prompt with task, direction, metric and slots. Workspace with the track's best, one folder per offer and the track's attempts | One decision per slot |
+
+Only direction generation is tool-free. A worker never returns code in a message.
 
 ## Call boundaries
 
-- Instantiate only the matching template in `src/prismcore/prompts/`. Send the minimal typed view from the search contract. Keep task text stable. Include each distinct artifact once per view by local ID, with contents or a private local file. Never substitute only a score or summary when code is required.
-- No per-round coordinator, critic, reflection, rewrite or summarization call. Derive context and bookkeeping in code. Have the worker return summary and change with its proposal. A worker invocation may contain multiple provider turns. Count every turn, tool context and billable retry in the usage ledger.
-- For a small edit, accept a precise replacement against an identified parent, or extract the worker's changed artifact from its private workspace. Verify the parent and exact match before applying edits. Reject ambiguous edits. Allow a complete artifact for major changes. Avoid echoing full unchanged files in final messages.
-- Bound history by a configurable window, default 6 recent local entries, 2 in lean. Preserve score, status and a one-line change for each. Keep the parent's actionable feedback. Save long diagnostics locally. Lean can trim repetitive feedback, retaining failures. Never silently truncate the task, required code or direction. If essential context cannot fit, stop with the measured size.
-- No automatic paid retries by default. An invalid worker result counts as a failed attempt with brief feedback. An invalid receiver batch makes no changes and records a protocol error. Charge usage even on failure.
+- Instantiate only the matching template in `src/prismcore/prompts/` and append the isolation instruction to every agent prompt. Keep task text stable.
+- No artifact is inlined in a prompt. Each one is a file in the workspace, so neither prompt size nor a history window limits what a track can see.
+- No per-round coordinator, critic, reflection, rewrite or summarization call. Derive context and bookkeeping in code. An agent invocation may contain many provider turns. Count every turn, tool context and billable retry in the usage ledger.
+- No automatic paid retries. Charge usage even on failure.
 
-## Required response fields
+## Validation
 
-Validate strict structured results locally. Supply the schema through the provider where supported. These field names are interface choices.
+Check structure only. Never reject on length, line count or wording.
 
-| Role | Output |
-|---|---|
-| Split | Ordered list of K directions with representation, construction and improvement |
-| Worker | Exactly one artifact or parent-bound edit set, plus summary and last change |
-| Receiver | Decisions with slot ID, action, short reason and a nonempty integration note for the single optional combination |
+| Role | Required | Otherwise |
+|---|---|---|
+| root, group | Exactly K directions, distinct, each with three nonempty text fields and nothing else | Stop with `invalid_direction` |
+| receiver | One row per slot, each with a known slot and action, at most one combine, a nonempty note on the combine | Apply nothing and record a protocol error with the reason |
+| worker | A readable artifact file within the task's size limit | Record a failed attempt whose summary is the exact reason |
 
-The runtime owns actor, parent, score and usage metadata. Do not accept model-written overrides. Keep raw provider diagnostics out of subsequent prompts.
+A worker's summary and change are normalized, never required. The runtime owns actor, parent, score and usage metadata. Do not accept model-written overrides. Keep raw provider diagnostics out of subsequent prompts.
 
 ## Provider contract
 
-Build a deterministic scripted provider plus a noninteractive Codex CLI adapter. Validate supported flags and event fields against the installed CLI before live use. Use a fresh private working directory/session for each invocation, machine-readable results, strict role schemas and no inherited project history. Direction calls must be tool-free. Restrict workers to their assigned files. Disable web access, unrelated integrations and delegation. Refuse live mode when the requested isolation or usage reporting cannot be provided. Test the process boundary with a local stand-in. Never use a development session as a worker.
+Build a deterministic scripted provider plus a noninteractive Codex CLI adapter. Both write the request's files into a fresh directory and collect the artifact afterwards. Validate supported flags and event fields against the installed CLI before live use. Never use a development session as a worker.
+
+Codex runs each role in one of two ways.
+
+| | Direction calls | Agent calls |
+|---|---|---|
+| Outer `sandbox-exec` | Yes. Only the Codex binary may execute | No. It would stop the agent's own commands |
+| `--sandbox` | `read-only` | Not passed. It would override the profile |
+| Command sandbox | Not applicable | Permission profile `track`, applied by Codex to each command |
+| Shell and code mode | Disabled, with a pinned tool-free model entry | Enabled. Current models call the shell through code mode |
+| Web search, subagents, memories, apps, plugins | Off | Off |
+| Time limit | None in the adapter | None in the adapter. The run interrupts a call at its wall limit or `call_timeout` |
+
+The `track` profile gives read access to `:minimal` and to the task's toolchain paths, write access to the workspace only, no network, and no access to `/tmp`. `CODEX_HOME` and the saved login sit beside the workspace, outside the profile, so agent commands cannot read them. The output schema sits there too. Project instruction files, rule files and bundled skills are not loaded.
+
+Before spending tokens, preflight both paths against a local probe that receives no prompt and no credential. The direction path must offer no tool. The agent path must offer the shell through code mode and nothing that reaches outside the workspace. Then preflight the same profile with `codex sandbox -P track`: a write inside the workspace succeeds, reads of `CODEX_HOME`, of the saved login and of `/tmp` fail, a loopback connection that succeeds outside fails inside, and the task's toolchain check command runs. Stop with a clear error otherwise. Refuse live mode when the requested isolation cannot be provided.
+
+The adapter accepts a loopback stand-in endpoint in place of the model provider. It drives the real CLI through the same command line with no login, for tests.
 
 ## Preview and report
 
-Before live execution, show topology, direction calls, planned rounds, possible exchange batches, budget and expected usage from measured per-role averages when available. Otherwise show counts and mark cost unknown. For K=3 and L=2, four initial calls plus nine workers per full ordinary round. All eleven exchange times with nine active recipients add at most 99 receiver invocations total. A combination uses the next normal worker slot.
+Before live execution, show topology, direction calls, planned rounds, possible exchange batches, budget and expected usage from measured per-role averages when available. Otherwise show counts and mark cost unknown. With unbounded rounds the worker count is unknown and the preview says so. For K=3 and L=2, four initial calls plus nine workers per full ordinary round. All eleven exchange times with nine active recipients add at most 99 receiver invocations total. A combination uses the next normal worker slot.
 
-Expose totals by role and track, cache hits, unique evaluations, actual and estimated tokens, tokens per unique evaluated proposal, and score versus cumulative usage. Use the report to identify waste. Avoid any fixed savings claim.
+Expose totals by role and track, cache hits, unique evaluations, actual and estimated tokens, tokens per unique evaluated proposal, score versus cumulative usage, tool events by type and the access audit. Use the report to identify waste. Avoid any fixed savings claim.

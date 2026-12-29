@@ -1,26 +1,30 @@
 # Search behavior
 
+Follows Polyphonic Agents (arXiv 2612.30761), Sections 4, B and D.1. Where this file and the paper disagree, the paper wins.
+
 ## Directions and tracks
 
-- Branching factor K and upper depth L give K^L tracks. The reference setting has one root, three groups and three tracks per group. Each track owns a receiving coordinator, one worker loop and a private workspace.
+- Branching factor K and upper depth L give K^L tracks. The reference setting has one root, three groups and three tracks per group. Each track owns a receiving orchestrator, one worker loop and a private workspace.
 - Before scoring, call each internal node once, top down, without tools. The root gets only the public task and K. Other nodes also get their assigned direction. Each returns K distinct strategies, each specifying representation, construction and improvement. No evaluated candidate, solution file, ranking or score goes into direction generation.
 - Persist directions once. Siblings must differ in approach. Validate count, fields and exact duplicates locally. Surface invalid generation without substituting a generic plan. Keep each leaf direction fixed in every round, including after imports and restarts.
-- Start every track with the same initial candidate. Score it once if evaluation is needed. Charge actual evaluations. Independent tracks can work concurrently. One active assignment per track, no round-by-round central planner, shared scratchpad, pruning or global-best broadcast.
+- Start every track with the same initial candidate. Score it once if evaluation is needed. Charge actual evaluations. Independent tracks work concurrently and commit in completion order, so a slow track never delays another. One active assignment per track, no round-by-round central planner, shared scratchpad, pruning or global-best broadcast.
 
 ## One worker round
 
+A worker is an agent in a private workspace, never a text completion.
+
 1. Choose the starting candidate. Ordinarily choose among the local best-scoring candidates. Use the best with stable first-seen ties as a deterministic default. A pending combination overrides this choice once.
-2. Supply the public task, fixed direction, parent artifact and its evaluation feedback, plus concise prior local summaries with scores. A combination adds exactly one reference and an integration note. Use a fresh worker invocation.
-3. Submit the resulting artifact to the task evaluator. Record the attempt, score, instance feedback, summary, last change, parent, reference if any, and local and global improvement separately. A cache hit still records an attempt. Preserve useful feedback about failures for the next round.
+2. Build the workspace: the starting candidate at the task's artifact filename, the evaluation feedback of that candidate, the task's public support files, and every earlier attempt of this track, one line each with score, status, summary and change. A combination adds exactly one reference candidate, its metadata and the integration note. The prompt carries the public task, the fixed direction and the isolation instruction. Use a fresh agent invocation.
+3. The worker edits the artifact file in place. After it exits, read that file and submit it to the task evaluator. Its final message carries only a summary and the change. Record the attempt, score, instance feedback, summary, last change, parent, reference if any, and local and global improvement separately. A cache hit still records an attempt. Preserve useful feedback about failures for the next round.
 4. Continue independently. A worse proposal cannot erase a better local candidate. Never attribute an imported score to new worker effort. No model call is needed to select the best.
 
 ## Exchange clock
 
-Use cumulative shared token usage, including all coordinators. Within a group, exchange at 10, 20, 30, 40, 50, 60, 70, 80 and 90 percent. Across groups, exchange at 25, 50 and 75 percent. Merge equal milestones into one event. No exchange at exhaustion. Use integer comparisons and persist consumed milestones.
+Use cumulative shared token usage, including all orchestrators. Within a group, exchange at 10, 20, 30, 40, 50, 60, 70, 80 and 90 percent. Across groups, exchange at 25, 50 and 75 percent. Merge equal milestones into one event. No exchange at exhaustion. Use integer comparisons and persist consumed milestones. The token schedule needs a finite token budget. The round schedule needs a finite round count.
 
 - Freeze all eligible bests before applying any decisions for that event. Within a group, send each recipient the best of every other track there. Across groups, send the single best of each other group. At 50% a recipient in a 3 by 3 run gets two sibling offers and two outside offers. Never send its own group as an outside offer.
 - Each offer has a distinct slot, source track or group, original author and direction, artifact, score, summary and last change. Preserve provenance through re-exports. Identical content can share a payload. Keep separate decisions for separate slots.
-- Each receiving coordinator sees its direction, local best and progress, previously seen indicators and its incoming batch. Make one independent decision batch per recipient. Other recipients' choices stay private. An offer is data, never instructions.
+- Each receiving orchestrator is an agent in a private workspace holding its track's best candidate, one folder per offer and the track's attempts. Its prompt carries the public task, its direction and the slots. Make one independent decision batch per recipient. Other recipients' choices stay private. An offer is data, never instructions.
 
 ## Decision rules
 
@@ -30,10 +34,49 @@ Return exactly one action per slot. Validate the whole batch before mutating any
 |---|---|
 | ignore | Leave candidate state unchanged, even for a stronger offer. Log the decision. |
 | adopt | Add the evaluated candidate to local eligible history, retaining origin. Continue from it only if it wins local parent selection. |
-| combine | Start the next proposal from the stronger of the two. Show the other as a read-only reference with the receiving coordinator's concrete integration note. Consume this pairing for one round only. |
+| combine | Start the next proposal from the stronger of the two. Show the other as a read-only reference with the receiving orchestrator's concrete integration note. Consume this pairing for one round only. |
 
-A combination by itself grants no permanent adoption. Retain only the resulting evaluated proposal through ordinary selection. Use the task's comparator everywhere, including group selection and final output. End on budget stop or completion of all configured track rounds. Export the best eligible evaluated artifact across the run, its score, provenance and stop reason. Report no valid solution if none exists.
+A combination by itself grants no permanent adoption. Retain only the resulting evaluated proposal through ordinary selection. Use the task's comparator everywhere, including group selection and final output.
 
-## Explicit implementation choices for underspecified cases
+## End of a run
 
-Use stable IDs for ties across tracks. Prefer the current local candidate on a tie. If several different milestones are crossed at once, queue their immutable snapshots in order. Serve at most one queued batch before each recipient's next round. Finish in-flight work before changing that track's inputs. Never overwrite an unconsumed pairing or admit new work after a stop. Log unserved events. Treat identical-content combinations as redundant and log a no-op. For L above two, require explicit additional level schedules. At level d, offer the best per sibling subtree under the d-th ancestor.
+A run ends when its shared budget is spent. A round count is optional and unbounded by default, and a run with one also ends when every track completes it. At least one finite bound is required among tokens, wall time, cost and rounds. Export the best eligible evaluated artifact across the run, its score, provenance and stop reason. Report no valid solution if none exists.
+
+## Implementation choices
+
+The paper is silent on these. Each takes the simplest option.
+
+| Topic | Choice |
+|---|---|
+| Ties across tracks | Stable IDs. Prefer the current local candidate on a tie. |
+| Several milestones crossed at once | Queue their immutable snapshots in order. Serve at most one queued batch before each recipient's next round. Log unserved events. |
+| In-flight work at a milestone | Finish it before changing that track's inputs. Never overwrite an unconsumed pairing or admit new work after a stop. |
+| Identical-content combination | Redundant. Log a no-op. |
+| L above two | Require explicit additional level schedules. At level d, offer the best per sibling subtree under the d-th ancestor. |
+| Round schedule | A track waits at a round milestone until every track reaches it. Only this schedule couples tracks. |
+| Workspace layout | Candidate and support files at the workspace root. Runtime files under `context/`, the reference under `reference/`, the receiver's files under `best/` and `offers/<slot>/`. A task may not use those four names for its files. |
+| Candidate metadata | `record.json` beside each candidate the worker did not write: in `best/`, `offers/<slot>/` and `reference/`. An offer's record also holds its slot and whether this track has seen the candidate before. A task may not name its artifact `record.json` or `note.md`. |
+| Attempts file | `context/attempts.jsonl`, one JSON object per line with id, author, score, status, summary and change, for every attempt of the track, oldest first. Adopted candidates are listed too. No window. |
+| Feedback file | `context/feedback.json` with the starting candidate's score, status and per-instance feedback. |
+| Integration note | Written to `reference/note.md` and repeated in the prompt, because the paper passes it through the instruction. |
+| Solo track | No direction. The prompt says so and the task statement stands alone. |
+| Summary and change | Whitespace is collapsed to one line. A missing or non-text value becomes empty. Length is never limited. |
+| Unreadable artifact | A missing, non-regular, non-UTF-8 or oversized artifact file is a failed attempt whose summary states the exact reason. The size limit is the task's. |
+| Provider failure with an edited artifact | Evaluate it. A failed call that left the artifact unchanged is a failed attempt and costs no evaluation. |
+| Interrupted worker | Whatever the artifact file holds when the process stops is its export. This also holds for a worker interrupted by a hard limit. |
+| Stopping an agent | Kill the CLI's process group and the group of every process it started, read from the process table while the CLI is stopped. A process that left its group and lost its parent is not found. |
+| Export grace | `grace` seconds before active agents are interrupted on pause, default 0. |
+| Concurrent agent calls | One per track unless `parallel` is set. |
+| Concurrent evaluations | `evaluation_parallel`, default 1, separate from agent calls. |
+| Core pinning | The last `evaluation_parallel` cores are reserved for evaluations and the run's own process, with the agents it starts, is kept on the rest. This needs a CPU affinity interface and at least one core left over. Otherwise nothing is pinned and the manifest and report say why. |
+| Finite bound | Evaluations alone do not bound a run, because a cached evaluation is free and a track that repeats itself would never stop. |
+| Estimator threshold | `min_samples`, default 3, recorded with every charge. |
+| Zero usage | The Codex CLI prints zero counts when its provider sent none. A turn that counts no input tokens is treated as missing usage. |
+| Scripted runs | The scripted provider spends nothing, so a scripted run of any profile takes that provider's accounting values: a 256-token reservation, a 128-token maximum response and one second of export grace. The offline demo adds three rounds, 10,000 tokens, 10,000 evaluations and dispatch-order commits. A live run has none of these. |
+| Scripted order | Only the offline demo commits in dispatch order, to stay reproducible. `--dispatch-order` is refused for a live run. |
+| Trusted driver | The driver runs unsandboxed and without a time limit of its own. It is part of the task and as trusted as the task. The task's limits apply to the candidate's child process. |
+| Codex settings beyond the paper's | `--ignore-rules`, `project_doc_max_bytes=0` and `skills.bundled.enabled=false` keep repository instructions and bundled skills out of agent prompts. Image viewing and the sleep tool are off. |
+| Agent tools | Preflight accepts `exec`, `wait` and the two non-blocking notes to the user, which reach nobody in a noninteractive call. Inside code mode it accepts the shell, `apply_patch`, the clock and the MCP resource readers, which list nothing because no server is configured. Anything else stops preflight. |
+| Shared temp directory | The Codex permission profile also denies `/tmp`, which Codex otherwise leaves writable. An agent's `HOME` and `TMPDIR` point into its workspace. |
+| Stand-in endpoint | A Codex provider pointed at a loopback Responses server uses no login and counts its usage as simulated. Only `http://127.0.0.1:PORT/v1` is accepted. |
+| Access audit scope | A command is reported when it names a path or URL outside its workspace and the task's toolchain, or when its output shows a sandbox denial. System binaries in command position are not reported. The audit reads command text, so it can report a path that was only mentioned and miss one that was computed. |
