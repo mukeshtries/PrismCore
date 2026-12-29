@@ -16,10 +16,11 @@ from ..config import Config
 from ..evaluation.evaluator import Evaluator, dedicated, journal
 from ..evaluation.scoring import Scorer
 from ..orchestration.planning import preview
-from ..providers.base import INFRA, Reply, fault_of
+from ..providers.base import HELD, Reply, fault_of, unstarted
 from ..providers.scripted import Scripted
 from ..serialization import digest, encode, parse
 from ..storage import Store
+from ..workers.protocol import text
 from ..workers.worker import TEMPLATES
 from .state import State
 
@@ -68,7 +69,7 @@ def transition(state, op, args, results=None):
         return state.settle(args["eid"], entry)
     if op == "reply":
         args = dict(args, response=state.store.get(args["response"]))
-    if op in ("start", "reply", "operation", "boundary", "reconfigure"):
+    if op in ("start", "retry", "reply", "operation", "boundary", "reconfigure"):
         return getattr(state, op)(**args)
     raise ValueError(f"unrecognized event {op}")
 
@@ -101,8 +102,6 @@ def replay(store, *, incomplete=False, worker=None, approve=None):
         if not outstanding <= allowed:
             raise ValueError("unrelated evaluator journal entry")
     elif outstanding or state.active or state.pending or not state.stop:
-        raise ValueError("incomplete wake or inconsistent evaluation ledger")
-    elif state.held and state.stop != "paused":
         raise ValueError("incomplete wake or inconsistent evaluation ledger")
     if state.tampered:
         raise ValueError("the evaluator changed during the run")
@@ -153,7 +152,7 @@ def fork(path, destination, **changes):
         shutil.copytree(parent.blobs, child.blobs, dirs_exist_ok=True)
         child.append("reconfigure", dict(args=args, effect=effect))
         child.append(
-            "boundary", dict(args=dict(reason="paused", elapsed=0), effect=state.boundary("paused", 0))
+            "boundary", dict(args=dict(paused=True, elapsed=0), effect=state.boundary(paused=True, elapsed=0))
         )
         save_report(child, state.report())
         return state.report()
@@ -205,10 +204,10 @@ class Run:
         self.finished = queue.SimpleQueue()
         self.state = None
         self.outage_from = None
-        self.attempts = {}
+        self.setbacks = {}
         self.final_stop = False
         self.recovering = False
-        self.stopped = set()
+        self.ended = {}
 
     @classmethod
     def resume(cls, path, *, config=None, task=None, **kwargs):
@@ -232,8 +231,7 @@ class Run:
             wake = next((k for k, (r, *_) in self.state.active.items() if r.actor == actor), None)
             result = self.event("operation", actor=actor, op=op, target=target, message=message, wake=wake)
             if result["allowed"] and op == "stop":
-                self.stopped.add(wake)
-                self.cancellations[wake].set()
+                self.end(wake, "stopped")
             return result["allowed"]
 
     def open(self):
@@ -296,12 +294,20 @@ class Run:
         pausing = self.pause_time is not None and now - self.pause_time >= self.cfg.grace
         if ending or pausing:
             self.final_stop = bool(ending)
-            for cancel in self.cancellations.values():
-                cancel.set()
+            self.interrupt()
         if self.cfg.call_timeout is not None:
             for key, cancel in self.cancellations.items():
-                if now - self.started[key] >= self.cfg.call_timeout:
-                    cancel.set()
+                if now - self.started[key] >= self.cfg.call_timeout and not cancel.is_set():
+                    self.end(key, "timeout")
+
+    def interrupt(self):
+        for cancel in self.cancellations.values():
+            cancel.set()
+
+    def end(self, call, fault):
+        """Stop one call for good. The run and every other call continue."""
+        self.ended[call] = fault
+        self.cancellations[call].set()
 
     def home(self, call):
         return self.store.path / "calls" / call
@@ -317,7 +323,8 @@ class Run:
             encode(asdict(result))
             return result
         except Exception as exc:
-            return Reply(error="provider failure", diagnostic=str(exc), fault="transient")
+            reason = f"provider failure: {text(str(exc)) or type(exc).__name__}"
+            return unstarted(request, root, error=reason, diagnostic=str(exc), fault="transient")
 
     def submit(self, eid, artifact, split="training", repeat=None):
         self.watch(self.evaluator.submit(eid, artifact, split, repeat=repeat), ("settle", eid))
@@ -333,59 +340,52 @@ class Run:
 
     def receive(self, call, reply):
         reply.fault = fault_of(reply)
-        if call in self.stopped:
-            # A local assignment stop ends this attempt. It is not an infrastructure failure.
-            reply.fault = "output"
-            self.stopped.discard(call)
-        elif self.final_stop and reply.fault in INFRA:
-            reply.export = True
+        ended = self.ended.pop(call, None)
+        if ended and reply.fault in HELD:
+            # The run ended this call itself. The provider did not fail.
+            reply.fault = ended
+            if ended == "timeout":
+                reply.error = f"stopped at call_timeout after {self.cfg.call_timeout:g} seconds"
+        reply.export = self.final_stop and bool(reply.fault)
+        actor = self.state.active[call][0].actor
         effect = self.event("reply", call=call, response=asdict(reply), elapsed=self.elapsed(reply.duration))
         if effect.get("evaluation"):
             eid = effect["evaluation"]
             self.submit(eid, self.state.pending[eid][0])
-        if effect.get("held"):
-            self.hold(call, reply)
-        else:
+        held = effect.get("held")
+        if not held and not effect.get("evaluation"):
+            shutil.rmtree(self.home(call), ignore_errors=True)
+        if reply.fault in ("", "output"):
+            # The model answered. The provider works, and so does this track.
             self.outage_from = None
-            self.attempts.pop(call, None)
-            if not effect.get("evaluation"):
-                shutil.rmtree(self.home(call), ignore_errors=True)
-
-    def hold(self, call, reply):
-        fault = reply.fault or "interrupted"
-        if fault in ("limit", "auth"):
-            self.paused = True
-            for cancel in self.cancellations.values():
-                cancel.set()
-            return
-        if fault == "transient":
-            now = time.monotonic()
-            if self.outage_from is None:
-                self.outage_from = now
-            remaining = self.cfg.outage - (now - self.outage_from)
-            if remaining <= 0:
-                self.paused = True
-                for cancel in self.cancellations.values():
-                    cancel.set()
-                return
-            attempt = self.attempts.get(call, 0)
-            self.attempts[call] = attempt + 1
-            delay = min(self.cfg.backoff * (2**attempt), remaining)
-            self.watch(self.retry(delay), ("retry", call))
-            return
-        # Pause, timeout, or crash. Resume restarts the same assignment.
-        if not self.recovering:
+            self.setbacks.pop(actor, None)
+        elif reply.fault == "transient" or (reply.fault == "request" and not held):
+            # A held call waits for its next try. A track whose call has ended waits for its next round,
+            # because a refused call is free and nothing else would slow the track down.
+            self.back_off(actor, ("retry", call) if held else ("rest", actor))
+        elif held and not self.recovering:
+            if reply.fault != "interrupted":
+                # A limit, a refused login or a rejected direction call. Nothing in flight would do better.
+                self.interrupt()
             self.paused = True
 
-    def retry(self, delay):
+    def back_off(self, actor, job):
+        """Wait before the next call of this actor, or pause when no call has succeeded for too long."""
+        now = time.monotonic()
+        if self.outage_from is None:
+            self.outage_from = now
+        remaining = self.cfg.outage - (now - self.outage_from)
+        if remaining <= 0:
+            self.paused = True
+            self.interrupt()
+            return
+        count = self.setbacks.get(actor, 0)
+        self.setbacks[actor] = count + 1
         done = Future()
-
-        def run():
-            time.sleep(max(delay, 0))
-            done.set_result(None)
-
-        threading.Thread(target=run, daemon=True).start()
-        return done
+        timer = threading.Timer(min(self.cfg.backoff * 2**count, remaining), done.set_result, [None])
+        timer.daemon = True
+        timer.start()
+        self.watch(done, job)
 
     def dispatch(self, pool):
         s = self.state
@@ -394,7 +394,10 @@ class Run:
         if not s.tracks and s.next_node() is None and not self.jobs:
             self.submit("initial", self.task.initial)
             return
+        resting = {key for op, key in self.jobs.values() if op == "rest"}
         for role, actor in s.ready():
+            if actor in resting:
+                continue
             # Agent calls have their own limit. Evaluations in flight never hold a track back.
             if len(s.active) + len(s.held) >= self.agents or self.paused:
                 break
@@ -410,6 +413,9 @@ class Run:
 
     def launch(self, pool, key, request):
         self.cancellations[key] = threading.Event()
+        if self.final_stop:
+            # Nothing may start now. The provider only reads back what an earlier try left.
+            self.cancellations[key].set()
         self.started[key] = time.monotonic()
         root = self.home(key)
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -425,18 +431,16 @@ class Run:
                 future = self.finished.get(timeout=0.05)
             except queue.Empty:
                 return
+        if future not in self.jobs:
+            # A timer that was already dropped.
+            return
         op, key = self.jobs.pop(future)
         result = future.result()
         if op == "reply":
             self.receive(key, result)
             self.cancellations.pop(key, None)
             self.started.pop(key, None)
-        elif op == "retry":
-            held = self.state.held.get(key)
-            ready = key in self.state.budget.active or self.state.budget.admit(key)
-            if held and not self.paused and ready:
-                self.launch(self._pool, key, held[0])
-        else:
+        elif op == "settle":
             self.settle(key)
             if key.startswith("proposal-"):
                 shutil.rmtree(self.home(key.removeprefix("proposal-")), ignore_errors=True)
@@ -448,7 +452,7 @@ class Run:
         began = {
             row["args"]["call"]: row["args"].get("began") or row["effect"].get("began")
             for op, row in self.store.read()
-            if op == "start"
+            if op in ("start", "retry")
         }
         self.recovering = True
         try:
@@ -463,8 +467,9 @@ class Run:
 
     def finish(self):
         s = self.state
-        reason = s.error or s.budget.stop or ("paused" if self.paused else "rounds")
-        if reason != "paused" and s.best and not s.tampered:
+        # The clock is read once, so the final evaluations cannot change why the run ended.
+        elapsed = s.budget.elapsed = self.elapsed()
+        if s.ending(self.paused) != "paused" and s.best and not s.tampered:
             split = "heldout" if s.task.heldout else "training"
             for n in range(len(s.final), s.task.repeats):
                 eid = f"final-{s.segment}-{n}"
@@ -472,11 +477,9 @@ class Run:
                 self.evaluator.submit(eid, s.best.artifact, split, repeat=repeat).result()
                 self.settle(eid)
                 if s.error:
-                    reason = s.error
                     break
-        if hasattr(self.scorer, "intact") and not self.scorer.intact():
-            reason = "evaluator"
-        self.event("boundary", reason=reason, elapsed=self.elapsed())
+        intact = not hasattr(self.scorer, "intact") or self.scorer.intact()
+        self.event("boundary", paused=self.paused, elapsed=elapsed, intact=intact)
         (self.store.path / "pause").unlink(missing_ok=True)
         report = s.report()
         save_report(self.store, report)
@@ -501,23 +504,33 @@ class Run:
             ) as ev:
                 self.evaluator = ev
                 with ThreadPoolExecutor(self.agents) as pool:
-                    self._pool = pool
                     self.recover()
                     while True:
                         self.poll()
-                        self.dispatch(pool)
                         self.restart(pool)
+                        self.dispatch(pool)
                         if not self.jobs:
                             break
                         self.drain_one()
                 return self.finish()
 
+    def pointless(self, op, key):
+        """Whether a job is a timer for a call that can no longer follow, so the run need not wait for it."""
+        s = self.state
+        if op == "retry":
+            return self.paused or self.final_stop
+        if op == "rest":
+            spent = s.tracks[key].round >= self.cfg.rounds
+            return bool(self.paused or s.error or s.budget.stop or spent)
+        return False
+
     def restart(self, pool):
-        if self.paused or self.state.error:
+        """Try the held assignments again. They were admitted before, so no spent budget stops them."""
+        self.jobs = {future: job for future, job in self.jobs.items() if not self.pointless(*job)}
+        if self.paused:
             return
-        for call, assignment in list(self.state.held.items()):
-            if call in self.cancellations or any(job[1] == call for job in self.jobs.values()):
-                continue
-            if call not in self.state.budget.active and not self.state.budget.admit(call):
-                break
-            self.launch(pool, call, assignment[0])
+        waiting = {key for op, key in self.jobs.values() if op == "retry"}
+        for call, (request, *_) in list(self.state.held.items()):
+            if call not in waiting:
+                self.event("retry", call=call, began=time.time())
+                self.launch(pool, call, request)

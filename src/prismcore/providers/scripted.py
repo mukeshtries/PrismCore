@@ -7,7 +7,7 @@ from pathlib import Path
 from statistics import median
 
 from ..serialization import digest, encode, parse
-from .base import Reply, collect, prepare
+from .base import Reply, collect, prepare, unstarted
 
 FAMILIES = (
     "coordinate descent",
@@ -37,7 +37,7 @@ class Scripted:
 
     def call(self, request, cancel, root=None):
         if cancel.is_set():
-            return Reply(refused=True, error="cancelled", fault="interrupted")
+            return unstarted(request, root, refused=True, error="cancelled", fault="interrupted")
         if not request.agent:
             reply = self.script(request, None, cancel) if self.script else None
             reply = reply or Reply(self.split(request.prompt), [dict(input=50, output=50)])

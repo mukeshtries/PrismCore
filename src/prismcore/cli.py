@@ -50,7 +50,7 @@ def parser():
         if name in ("run", "preview", "fork", "resume"):
             cmd.add_argument("--schedule", choices=["tokens", "rounds", "off"])
             cmd.add_argument("--levels", type=parse, help="JSON mapping from level to milestones")
-            for key in ("parallel", "evaluation_parallel", "assignment_tokens"):
+            for key in ("parallel", "evaluation_parallel", "assignment_tokens", "call_failures"):
                 cmd.add_argument("--" + key.replace("_", "-"), type=int)
             for key in ("call_timeout", "grace", "backoff", "outage"):
                 cmd.add_argument("--" + key.replace("_", "-"), type=float, help="seconds")

@@ -7,7 +7,7 @@ from ..config import Config
 from ..evaluation.evaluator import evaluation_key
 from ..evaluation.task import Task
 from ..orchestration.search import Candidate, Schedule, Track, Tree, better, decide
-from ..providers.base import INFRA, Reply
+from ..providers.base import HELD, Reply, fault_of
 from ..serialization import digest
 from ..workers.protocol import directions, text
 from ..workers.worker import Context, Worker
@@ -15,6 +15,7 @@ from . import access
 from .accounting import Budget
 
 ROLES = ("root", "group", "worker", "receiver")
+DIRECTORS = ("root", "group")
 
 
 def tally():
@@ -49,6 +50,9 @@ class State:
         self.tracks = {}
         self.active = {}
         self.held = {}
+        # Per unfinished call: its last failure, how many transient ones in a row, and when they began.
+        self.failures = {}
+        self.successes = 0
         self.pending = {}
         self.candidates = {}
         self.best = None
@@ -173,6 +177,13 @@ class State:
             evaluations=1 if role == "worker" else 0,
         )
 
+    def retry(self, call, began=0):
+        """Another try of a held assignment. It is a call in flight again."""
+        assignment = self.held.pop(call)
+        self.active[call] = assignment
+        request = assignment[0]
+        return dict(role=request.role, actor=request.actor, round=request.round, began=began)
+
     def charge(self, call, request, reply):
         role = request.role
         charge = self.budget.charge(
@@ -210,10 +221,9 @@ class State:
 
     def proposal(self, request, parent, result):
         """The candidate a worker left behind, or the exact reason there is none to evaluate."""
-        if result.refused and not result.export:
-            return None, result.error or "the call was refused"
         if result.artifact is None:
-            return None, result.artifact_error or result.error or "no artifact was collected"
+            missing = result.artifact_error or "no artifact was collected"
+            return None, f"{result.error}, and {missing}" if result.error else missing
         if result.error and result.artifact == parent.artifact:
             return None, f"{result.error}, and {request.artifact} was left unchanged"
         if not self.task.fits(result.artifact):
@@ -224,9 +234,26 @@ class State:
             )
         return result.artifact, None
 
+    def fail(self, call, role, fault, reason):
+        """Record a failure. Returns whether the assignment is held for another try."""
+        row = self.failures.setdefault(call, dict(count=0, since=self.successes))
+        row.update(fault=fault, reason=reason)
+        if fault == "transient":
+            if not row["count"]:
+                row["since"] = self.successes
+            row["count"] += 1
+        if role in DIRECTORS:
+            # No track can run without its direction, so only the run can stop waiting for one.
+            return fault != "output"
+        if fault != "transient":
+            return fault in HELD
+        others = [f for key, f in self.failures.items() if key != call and f["count"]]
+        # Others have succeeded since this call began to fail, and none has begun to fail since then.
+        alone = row["since"] < self.successes and all(f["since"] < self.successes for f in others)
+        return row["count"] < self.cfg.call_failures or not alone
+
     def reply(self, call, response, elapsed):
-        held = self.held.pop(call, None)
-        request, parent, ref, batch, node, time = held or self.active.pop(call)
+        request, parent, ref, batch, node, time = self.active.pop(call)
         result = Reply(**response)
         if elapsed < self.budget.elapsed or not isfinite(elapsed):
             raise ValueError("invalid clock")
@@ -235,22 +262,23 @@ class State:
         self.observe(call, request, result)
         role, actor = request.role, request.actor
         effect = dict(charge=charge, triggered=self.cross(), status="ok")
-        fault = result.fault
-        if not fault and (result.error or result.refused):
-            fault = (
-                "interrupted" if result.refused or result.error in ("interrupted", "cancelled") else "output"
-            )
-        if fault in INFRA and not result.export:
+        fault = fault_of(result)
+        if fault and self.fail(call, role, fault, result.error or fault) and not result.export:
             # Keep the assignment. The round, the history and any combination or batch stay as they were.
             self.held[call] = (request, parent, ref, batch, node, time)
-            if role in ("worker", "receiver"):
-                self.tracks[actor].busy = True
             # The assignment is still in flight, so a soft limit must not drop it.
             self.budget.active.add(call)
             effect.update(status=fault, reason=result.error or fault, held=True)
             return effect
+        self.failures.pop(call, None)
+        if fault in ("", "output"):
+            # The model answered, whatever the answer was worth.
+            self.successes += 1
         failed = result.error or result.refused
-        if role in ("root", "group"):
+        if role in DIRECTORS and fault not in ("", "output"):
+            # The run ended during this call. That says nothing about the directions.
+            effect.update(status="provider_error", reason=result.error or fault)
+        elif role in DIRECTORS:
             try:
                 if failed:
                     raise ValueError(result.error or "the call was refused")
@@ -454,26 +482,54 @@ class State:
             message=self.blob(message) if allowed and op == "message" else None,
         )
 
-    def boundary(self, reason, elapsed):
-        if self.active or self.pending or (self.held and reason != "paused"):
+    def ending(self, paused):
+        """Why the segment ends. This is the only place that decides it.
+
+        A held assignment is unfinished work, so a segment that has one can only pause. Resume
+        finishes the assignment, and the run then ends with the reason that applies.
+        """
+        if self.held:
+            return "paused"
+        return self.error or self.budget.stop or ("paused" if paused else "rounds")
+
+    def boundary(self, paused, elapsed, intact=True):
+        if self.active or self.pending:
             raise ValueError("incomplete wake")
         if elapsed < self.budget.elapsed or not isfinite(elapsed):
             raise ValueError("invalid clock")
         self.budget.elapsed = elapsed
-        # Only a changed evaluator invalidates results.
-        self.tampered = self.tampered or reason == "evaluator"
-        self.stop = reason
-        self.finished = reason != "paused"
+        if not intact:
+            # Only a changed evaluator invalidates results.
+            self.tampered = True
+            self.error = "evaluator"
+        self.stop = self.ending(paused)
+        self.finished = self.stop != "paused"
         # The access audit is observational. Its findings are reported and change nothing else.
         findings = access.audit(self.commands, self.task.toolchain)
         self.commands = []
         self.access += findings
         return dict(
-            reason=reason,
+            reason=self.stop,
+            held=self.waiting(),
             winner=self.best.id if self.best and not self.tampered else None,
             unserved={t.name: [m for m, _ in t.queue] for t in self.tracks.values() if t.queue},
             access=findings,
         )
+
+    def waiting(self):
+        """The held assignments and why each one is not finished."""
+        return [
+            dict(
+                call=call,
+                role=request.role,
+                actor=request.actor,
+                round=request.round,
+                fault=self.failures[call]["fault"],
+                reason=self.failures[call]["reason"],
+                failures=self.failures[call]["count"],
+            )
+            for call, (request, *_) in self.held.items()
+        ]
 
     def reconfigure(self, config, approval, fork=False, provider=None, runtime=None):
         cfg = Config(**config)
@@ -507,6 +563,8 @@ class State:
                     inherited[name] += value
             self.inherited = inherited
             self.reset_accounting()
+            # A spent budget or a failed start belongs to the parent. The fork begins again.
+            self.error = None
             self.events = []
             self.final = []
         self.cfg = cfg
@@ -558,6 +616,7 @@ class State:
         )
         return dict(
             stop=self.stop,
+            held=self.waiting(),
             live=self.cfg.live,
             model=self.cfg.model,
             provider=self.provider,

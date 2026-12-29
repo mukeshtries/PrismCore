@@ -73,9 +73,23 @@ class Handler(BaseHTTPRequestHandler):
         if self.path != "/v1/responses" or self.headers.get("Authorization"):
             return self.send_error(400, "stand-in server")
         refused = server.refuse(payload) if server.refuse else None
+        if refused == "drop":
+            # A stream that opens and then ends without its last event.
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            created = dict(type="response.created", response={"id": "resp"})
+            return self.wfile.write(f"event: response.created\ndata: {json.dumps(created)}\n\n".encode())
         if refused:
             status, message = refused
-            return self.send_error(status, message)
+            if isinstance(message, str):
+                return self.send_error(status, message)
+            data = json.dumps(message).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            return self.wfile.write(data)
         items = server.respond(payload)
         usage = {
             "input_tokens": 100,
@@ -100,7 +114,8 @@ class Handler(BaseHTTPRequestHandler):
 def serve(respond, silent=False, refuse=None):
     """Serve on a free loopback port. `silent` leaves usage out of every response.
 
-    `refuse(payload)` may return `(status, message)` to reject the request before any generation.
+    `refuse(payload)` may return `(status, message)` to reject the request before any generation, with
+    a dict message sent as a JSON body, or "drop" to lose the connection.
     """
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.respond, server.silent, server.refuse = respond, silent, refuse

@@ -29,13 +29,15 @@ class Reply:
     refused: bool = False
     diagnostic: str = ""
     duration: float = 1.0
-    # Empty on success. Otherwise transient, limit, auth, output or interrupted.
-    fault: str = ""
-    # Set by the run when a final stop scores a partial artifact.
+    fault: str = ""  # Empty on success. Otherwise a class from HELD or ENDED.
+    # Set by the run when it is ending for good, so nothing will continue this assignment.
     export: bool = False
 
 
-INFRA = ("transient", "limit", "auth", "interrupted")
+# The assignment waits for a retry or a resume.
+HELD = ("transient", "limit", "auth", "interrupted")
+# The assignment is over. Trying the same request again would not help, or the run ended this call.
+ENDED = ("request", "timeout", "stopped", "output")
 
 
 def fault_of(reply):
@@ -47,6 +49,14 @@ def fault_of(reply):
     if reply.error:
         return "output"
     return ""
+
+
+def unstarted(request, root, **fields):
+    """The reply for a try that never ran. An earlier try may have left an edited artifact."""
+    reply = Reply(**fields)
+    if request.artifact and root is not None:
+        reply.artifact, reply.artifact_error = collect(request, Path(root) / "work")
+    return reply
 
 
 def prepare(request, work):

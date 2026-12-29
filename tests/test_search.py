@@ -206,6 +206,11 @@ class Protocol(unittest.TestCase):
             ("solo", {"tokens": 100, "live": True, "model": "m", "reserve": 9}, "max_response must be set"),
             (
                 "solo",
+                dict(tokens=100, live=True, model="m", reserve=9, max_response=9, backoff=1, outage=2),
+                "call_failures must be set",
+            ),
+            (
+                "solo",
                 {
                     "tokens": 100,
                     "live": True,
@@ -214,6 +219,7 @@ class Protocol(unittest.TestCase):
                     "max_response": 9,
                     "backoff": 1,
                     "outage": 2,
+                    "call_failures": 3,
                     "ordered": True,
                 },
                 "scripted runs",
@@ -222,7 +228,15 @@ class Protocol(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, reason):
                 Config.profile(name, **kwargs)
         live = Config.profile(
-            "solo", tokens=100, live=True, model="m", reserve=9, max_response=9, backoff=1, outage=2
+            "solo",
+            tokens=100,
+            live=True,
+            model="m",
+            reserve=9,
+            max_response=9,
+            backoff=1,
+            outage=2,
+            call_failures=3,
         )
         self.assertEqual((live.grace, live.record()["wall"]), (0, None))
 

@@ -71,7 +71,7 @@ Use `prismcore <command> --help` for all options.
 | `reference` | 9 tracks, high effort, 24 hour ceiling | The complete search behavior. Needs a token budget |
 | `solo` | 1 track, no exchange | Small tasks. Needs a bound such as `--rounds` |
 
-Live model calls happen only with `--live`, a named profile, an explicit model, a token budget, a reservation and a maximum response. See [live execution](docs/usage.md#explicit-live-execution) before enabling them.
+Live model calls happen only with `--live`, a named profile, an explicit model, a token budget, a reservation, a maximum response and the retry limits. See [live execution](docs/usage.md#explicit-live-execution) before enabling them.
 
 ## Documentation
 

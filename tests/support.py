@@ -5,11 +5,12 @@ import subprocess
 import sys
 from pathlib import Path
 
-from prismcore.config import Config
+from prismcore.config import SCRIPTED, Config
 from prismcore.evaluation import sandbox
 from prismcore.evaluation.external import External
 from prismcore.evaluation.task import Task
 from prismcore.providers.base import Reply
+from prismcore.providers.codex import Codex
 from prismcore.serialization import parse
 
 PYTHON = str(Path(sys.executable).resolve())
@@ -19,6 +20,40 @@ PREFIX = str(Path(sys.base_prefix).resolve())
 def offline(**settings):
     """The demo profile: three rounds, a 10,000-token budget and dispatch-order commits."""
     return Config.profile("offline", **settings)
+
+
+def live(**settings):
+    """A live solo configuration for a stub binary. Nothing here can reach a model."""
+    settings = dict(model="test-model", tokens=100_000, rounds=1) | settings
+    return Config.profile("solo", live=True, **(SCRIPTED | settings))
+
+
+# Every stub answers the login check, and proves that only the fake login was linked into a clean home.
+LOGIN = """#!{python}
+import json, os, pathlib, sys
+home = pathlib.Path(os.environ['CODEX_HOME'])
+linked = os.listdir(home)
+if sys.argv[-2:] == ['login', 'status']:
+    assert linked == ['auth.json'] and (home / 'auth.json').read_text() == 'fake login'
+    print('Logged in using ChatGPT')
+    sys.exit()
+def show(**event):
+    print(json.dumps(event), flush=True)
+"""
+
+
+def stub(root, code, **settings):
+    """The Codex adapter with a stub binary, a fake saved login and a fake home, as after a preflight."""
+    home = root / "codex-home"
+    home.mkdir(exist_ok=True)
+    provider = Codex("test-model", "high", **settings)
+    provider.home, provider.auth, provider.binary = home, home / "auth.json", root / "stub.py"
+    provider.auth.write_text("fake login")
+    provider.binary.write_text(LOGIN.format(python=PYTHON) + code)
+    provider.binary.chmod(0o700)
+    provider.catalogs = {False: "{}", True: "{}"}
+    provider.ready = True
+    return provider
 
 
 def reply(body=None, tokens=100, **fields):

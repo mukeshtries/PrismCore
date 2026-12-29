@@ -28,6 +28,7 @@ from prismcore.providers.codex import (
     loopback,
     parse_events,
     restricted_catalog,
+    sandbox,
     track_profile,
 )
 from prismcore.providers.scripted import Scripted
@@ -36,15 +37,14 @@ from prismcore.runtime.engine import Run, audit
 from prismcore.storage import Store
 from prismcore.workers.protocol import schema
 from tests import EXAMPLES, responses
-from tests.support import PER_INSTANCE, PREFIX, PYTHON, external, nested_sandbox, offline, workspaces
+from tests.support import PER_INSTANCE, PREFIX, PYTHON, external, nested_sandbox, offline, stub, workspaces
 
 STUB = r"""
-import sys, json, os, pathlib
 cfg = pathlib.Path(sys.argv[sys.argv.index('--output-schema') + 1])
 assert json.loads(cfg.read_text())['required'] == ['directions']
 assert not pathlib.Path('AGENTS.md').exists()
 assert os.listdir('.') == []
-assert os.path.dirname(os.getcwd()) == os.environ['HOME']
+assert os.path.dirname(os.getcwd()) == os.path.dirname(os.environ['HOME'])
 assert os.environ['CODEX_HOME'] == os.environ['HOME'] + '/cli'
 assert sys.stdin.read() == 'request'
 assert '--no-subagents' in sys.argv
@@ -67,7 +67,6 @@ print('{"type":"turn.completed","usage":{"input_tokens":20,"cached_input_tokens"
 
 # What an agent call looks like from the CLI's side: a workspace, a permission profile, its own tools.
 AGENT = r"""
-import sys, json, os, pathlib
 args, cwd = sys.argv, pathlib.Path.cwd()
 cfg = pathlib.Path(args[args.index('--output-schema') + 1])
 assert json.loads(cfg.read_text())['required'] == ['summary', 'change']
@@ -93,8 +92,6 @@ assert sorted(p.name for p in cwd.iterdir()) == ['.tmp', 'candidate.json', 'cont
 assert 'Work only inside this directory' in sys.stdin.read()
 feedback = json.loads(pathlib.Path('context/feedback.json').read_text())
 pathlib.Path('candidate.json').write_text('[6,4,2]')
-def show(**event):
-    print(json.dumps(event), flush=True)
 show(type='thread.started', thread_id='example')
 show(type='turn.started')
 show(type='item.started', item=dict(id='i1', type='command_execution', command="/bin/zsh -lc 'cat candidate.json'", status='in_progress'))
@@ -167,8 +164,12 @@ class Adapter(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        self.root = Path(tmp.name).resolve()
         self.file = self.root / "stub.py"
+        # The outer sandbox lets only the native binary execute, and a stub is a script.
+        outer = patch("prismcore.providers.codex.sandbox", lambda binary, *_, **__: [str(binary)])
+        outer.start()
+        self.addCleanup(outer.stop)
         self.request = Request("root", "root", 0, "request")
         files = {"candidate.json": "[0,0,0]", "context/feedback.json": "{}"}
         self.work = Request(
@@ -183,8 +184,7 @@ class Adapter(unittest.TestCase):
         self.cancel = threading.Event()
 
     def provider(self, code, **settings):
-        self.file.write_text(code)
-        return Codex("test-model", "high", command=[sys.executable, str(self.file)], standin=True, **settings)
+        return stub(self.root, code, **settings)
 
     def test_process_boundary_and_cleanup(self):
         provider = self.provider(STUB)
@@ -286,7 +286,7 @@ class Adapter(unittest.TestCase):
             '{"type":"turn.failed","error":{"message":"routing failed"}}'
         )
         result = parse_events(events)
-        self.assertEqual(result.error, "turn failed")
+        self.assertEqual((result.error, result.fault), ("turn failed: routing failed", "transient"))
         self.assertEqual(result.events, [])
 
     def test_partial_second_turn_preserves_charges(self):
@@ -343,7 +343,15 @@ class Adapter(unittest.TestCase):
 
     def test_chatgpt_only(self):
         cfg = Config.profile(
-            "solo", live=True, model="example", tokens=100, reserve=9, max_response=9, backoff=1, outage=2
+            "solo",
+            live=True,
+            model="example",
+            tokens=100,
+            reserve=9,
+            max_response=9,
+            backoff=1,
+            outage=2,
+            call_failures=3,
         )
         with patch.dict(os.environ, {}, clear=True):
             provider = backend(cfg, demo())
@@ -469,34 +477,36 @@ class Adapter(unittest.TestCase):
             restricted_catalog(self.root, "unknown")
 
     def test_private_login_and_workspace(self):
-        from subprocess import CompletedProcess
+        provider = self.provider("")
+        for role, agent in (("root", False), ("worker", True)):
+            root = self.root / f"session-{agent}"
+            root.mkdir()
+            with provider.session(root, role, agent) as (cmd, env, work):
+                home = Path(env["CODEX_HOME"])
+                # The login is linked into the CLI's private home, never into the workspace.
+                self.assertEqual([p.name for p in work.iterdir()], [".tmp"] if agent else [])
+                self.assertFalse(home == work or work in home.parents)
+                self.assertEqual((home / "auth.json").readlink(), provider.auth)
+                self.assertEqual(cmd[0], str(provider.binary))
+                private = {"HOME", "CODEX_HOME", "TMPDIR", "PATH"}
+                if agent:
+                    self.assertEqual(set(env), private)
+                    self.assertEqual(env["HOME"], str(work))
+                else:
+                    self.assertEqual(set(env), private | {"SSL_CERT_FILE"})
+                    self.assertEqual(env["SSL_CERT_FILE"], "/private/etc/ssl/cert.pem")
+            # Only the workspace outlives a try. The saved login itself is untouched.
+            self.assertEqual([p.name for p in root.iterdir()], ["work"])
+            self.assertEqual(provider.auth.read_text(), "fake login")
 
-        provider = Codex("example", "low")
-        provider.binary = Path("/usr/bin/false")
-        provider.auth = self.root / "saved-login"
-        provider.catalogs = {False: "{}", True: "{}"}
-        for agent in (False, True):
-            session = self.root / f"session-{agent}"
-            session.mkdir()
-            with patch(
-                "prismcore.providers.codex.subprocess.run",
-                return_value=CompletedProcess([], 0, "Logged in using ChatGPT", ""),
-            ):
-                cmd, env, work, _ = provider.session(session, agent)
-            home = Path(env["CODEX_HOME"])
-            # The login is linked into the CLI's private home, never into the workspace.
-            self.assertEqual([p.name for p in work.iterdir()], [".tmp"] if agent else [])
-            self.assertFalse(home == work or work in home.parents)
-            self.assertEqual((home / "auth.json").readlink(), provider.auth)
-            if agent:
-                # No outer sandbox: Codex sandboxes each command with the profile instead.
-                self.assertEqual(cmd, ["/usr/bin/false"])
-                self.assertEqual(set(env), {"HOME", "CODEX_HOME", "TMPDIR", "PATH"})
-                self.assertEqual(env["HOME"], str(work))
-            else:
-                self.assertEqual(cmd[0], "/usr/bin/sandbox-exec")
-                self.assertEqual(set(env), {"HOME", "CODEX_HOME", "TMPDIR", "PATH", "SSL_CERT_FILE"})
-                self.assertEqual(env["SSL_CERT_FILE"], "/private/etc/ssl/cert.pem")
+    @unittest.skipUnless(sys.platform == "darwin", "sandbox-exec is part of macOS")
+    def test_only_direction_calls_use_the_outer_sandbox(self):
+        provider = self.provider("", endpoint="http://127.0.0.1:9/v1")
+        with patch("prismcore.providers.codex.sandbox", sandbox):
+            for role, agent in (("root", False), ("worker", True)):
+                with provider.session(self.root / role, role, agent) as (cmd, _, _):
+                    # Codex sandboxes each command of an agent with the profile instead.
+                    self.assertEqual(cmd[0], str(provider.binary) if agent else "/usr/bin/sandbox-exec")
 
 
 class Evaluators(unittest.TestCase):
@@ -878,6 +888,52 @@ class RealCli(unittest.TestCase):
         self.assertEqual(len(worker_requests), 1)
         self.assertEqual(report["trace"], [])
         self.assertEqual(audit(self.root / "run")["stop"], "paused")
+
+    def test_error_responses_keep_their_class(self):
+        """The classifier against what the installed CLI really prints, not against a copy of it."""
+        answer = {}
+        rejected = {"error": {"type": "invalid_request_error", "message": "Invalid schema", "code": "401"}}
+        cases = [
+            ((401, "Incorrect key"), "auth"),
+            ((429, "Too many"), "limit"),
+            ((400, rejected), "request"),
+            ((413, "Too large"), "request"),
+            ((500, "status 429, login quota 1403"), "transient"),
+            ("drop", "transient"),
+        ]
+        work = Request("worker", "solo", 1, "Improve it.", {"candidate.json": "[0]"}, "candidate.json", True)
+        with responses.serve(self.respond, refuse=lambda payload: answer["now"]) as server:
+            provider = self.provider(server)
+            for answer["now"], fault in cases:
+                with self.subTest(answer["now"]):
+                    reply = provider.call(work, threading.Event())
+                    self.assertEqual((reply.fault, reply.refused), (fault, True), reply.diagnostic)
+                    self.assertNotEqual(reply.error, "turn failed")
+
+    def test_dropped_connection_is_retried_in_the_same_workspace(self):
+        seen = []
+
+        def drop(payload):
+            # The first try edits the candidate. Its next request loses the connection.
+            seen.append(self.prompt_text(payload))
+            return "drop" if len(seen) == 2 else None
+
+        def respond(payload):
+            if len(seen) < 3:
+                return self.respond_demo(payload)
+            if responses.step(payload) == 0:
+                return [responses.shell(1, "cat candidate.json")]
+            self.assertIn("[5,5,3]", responses.outputs(payload)[0])
+            return [responses.message({"summary": "kept", "change": "nothing more"})]
+
+        with responses.serve(respond, refuse=drop) as server:
+            cfg = Config.profile("solo", rounds=1, model=MODEL)
+            report = Run(self.root / "run", cfg, demo(), self.provider(server)).execute()
+        self.assertEqual((report["stop"], report["calls"]["worker"]), ("rounds", 2))
+        self.assertEqual((report["winner"]["artifact"], report["winner"]["summary"]), ("[5,5,3]\n", "kept"))
+        # The dropped call had generated a tool call, so it is charged by estimate.
+        self.assertGreater(report["usage"]["estimated"], 0)
+        self.assertEqual(report, audit(self.root / "run"))
 
     def test_outage_pauses_and_resume_finishes(self):
         mode = {"fail": False}

@@ -26,9 +26,33 @@ The task defines its evaluator: the entry command of a trusted driver, the evalu
 
 An assignment names an idle owned track, initial or evaluated parent, optional references, instruction and an optional token allowance. Its settings come from recorded configuration. Runtime operations include start, stop, wait and record message. Enforce ownership. Log allowed and refused operations with the triggering wake. Deliver changes at assignment boundaries. Record evaluation events and an assignment stop with reason and best export.
 
-Every model call is a request with a role, actor, round, prompt, files keyed by relative path, the artifact path to collect and whether it is an agent call. The state machine builds requests deterministically from the log. A provider writes the files into the call's directory in the run, runs the call and collects the artifact. It never holds a run or evaluator handle. That directory stays until the call settles.
+Every model call is a request with a role, actor, round, prompt, files keyed by relative path, the artifact path to collect and whether it is an agent call. The state machine builds requests deterministically from the log. A provider writes the files into the call's directory in the run, runs the call and collects the artifact. It never holds a run or evaluator handle.
 
-Classify every provider failure as transient, usage or rate limit, authentication, unusable model output, or interrupted. Only unusable model output is a failed attempt. A transient, limit, authentication or interrupted failure does not advance the round, enter the track's history, or consume a pending combination or migration batch. The same holds for root and group calls. Retry a transient failure with backoff. On a usage limit, an authentication failure, or transient failures lasting longer than the configured outage, pause the run so it can be resumed. Do not keep calling a failing provider.
+An assignment may take several tries. The workspace belongs to the assignment: it stays, with its edits, until the call settles. Everything else belongs to one try and is new each time: the CLI home, the login link, the output schema and the model catalog. Log every try after the first as a retry event, so a crash during a retry is charged like any other interrupted call.
+
+### Failure classes
+
+| Class | Meaning | Effect |
+|---|---|---|
+| transient | A dropped connection, a server error, or anything not recognized below | Held and retried with backoff |
+| limit | A usage limit, rate limit or quota | Held. The run pauses at once |
+| auth | The login was refused or is unavailable | Held. The run pauses at once |
+| interrupted | The run stopped the call because it paused, or the run crashed | Held until resume |
+| request | Specific to this request: context length, an invalid request, a refusal or an incomplete response | Ends the assignment |
+| timeout | The call reached `call_timeout` | Ends the assignment |
+| stopped | A stop operation on the track's own assignment | Ends the assignment |
+| output | The turn finished, but its final message is missing or unusable | Ends the assignment |
+
+A held assignment does not advance the round, enter the track's history, or consume a pending combination or migration batch.
+
+Ending an assignment depends on its role. A worker's edited artifact is scored. Without an edit, record a failed attempt with the real reason. A receiver batch changes nothing and is logged with the reason. A direction call never ends this way, because no track can run without it: it stays held and the run pauses with the reason. Only unusable output from a direction call stops the run, with `invalid_direction`.
+
+### One failing call and a provider outage
+
+- Count consecutive transient failures per call. The count comes from the log, so it survives a resume. An interruption neither adds to it nor clears it.
+- `call_failures` limits it. A call that reaches the limit ends its assignment if the provider works for others: another call has succeeded since this call began to fail, and no other call has begun to fail since the last success.
+- Otherwise nothing distinguishes the failure from an outage. Keep the assignment and keep retrying. When no call has succeeded for `outage` seconds, pause the run. Only a reply from the model counts as a success.
+- After an assignment ends on a rejected request or on the limit, its track waits before its next call, with the same backoff. Such calls cost nothing, so without the wait a track could fail rounds without end. A timeout is charged and does not count toward an outage.
 
 Use one append-only ordered log per run. Store artifacts, prompts, workspace files, replies and feedback by content digest. Each call's start event records its prompt digest and its file manifest as a map from path to blob digest. Each reply records its tool events. Derive state from the log. Projection tables and checkpoints are disposable. Preserve random seeds and decision order.
 
@@ -38,7 +62,7 @@ Use one append-only ordered log per run. Store artifacts, prompts, workspace fil
 - Missing or inconsistent usage never rejects a reply. A turn that counts no input tokens reported nothing. Estimate partial reports by adding one maximum response, and absent reports by the largest completed call in that role. If no prior call exists use the configured reservation. With sufficient samples, cap estimates at twice the fastest completed role rate times call duration. Record the sample threshold used. A confirmed refusal before generation costs zero.
 - The reservation and the maximum response are required settings. A live run states both. A scripted run takes the scripted provider's values.
 - Serialize admission and accounting across concurrent calls. Track in-flight reservations separately and reconcile on completion. Move migration clocks by charged usage, including estimates, never reservations. A soft limit blocks new assignments and wakes, allowing in-flight work to finish. A hard limit interrupts active agents when reached. An interrupted worker's artifact file is still its export. Record any overrun due to usage reporting latency.
-- An agent call is limited only by the remaining wall time unless `call_timeout` is set.
+- An agent call is limited only by the remaining wall time unless `call_timeout` is set. That limit applies to each try and ends only that call. Other tracks continue.
 - The evaluation limit is optional and off by default. When set, count evaluations per instance. The evaluation server atomically rejects new uncached work when its limit is spent. Let admitted evaluations settle. An assignment token allowance is optional and off by default. When set, check it after each proposal's evaluation response.
 - Record the real elapsed time of every call, including one that is interrupted, so an interrupted call is never charged zero tokens.
 
@@ -52,6 +76,10 @@ Isolation combines private directories, one standard instruction and an observat
 - Only a changed evaluator invalidates results. Each segment ends by comparing the evaluator's files with the digest recorded at run creation. A mismatch stops the run with no winner.
 
 ## Lifecycle
+
+The state decides how a segment ends, in one place and from the log alone. While any assignment is held the segment can only end as paused, whatever budget is spent or error is recorded, and the report lists each held assignment with its reason. Otherwise the reason is a recorded error, then a spent budget, then a requested pause, then completed rounds. Every reason produces a report.
+
+Resume finishes the held assignments first, also when no new work may start, and then ends with the real reason. If no wall time is left, or a hard limit is reached, a held call is not started again. Its workspace is read as it is, and an edited file is its export.
 
 Pause or stop interrupts active agents after the configured grace. The grace has no fixed value in the engine. Interrupting an agent also stops every command it started. Let outstanding evaluations settle. After a pause or a crash, resume restarts the same assignment: the same round, parent, combination or migration batch, and the partly edited workspace. A half-finished file is not scored as that round's attempt. Only when the run is ending for good, such as a hard limit, is the partial file scored as the export. Resume by validating identity and reconciling pending evaluation IDs with the evaluator journal before continuing. Avoid duplicate charges, lost decisions or repeated direction generation. Refuse environment or search-method changes. Other identity differences need explicit recorded approval, including runtime, model, effort and coordination changes. A live run requires an explicit task and never falls back to the demo task.
 

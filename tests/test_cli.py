@@ -48,6 +48,8 @@ class Cli(unittest.TestCase):
         live += ("--task", str(EXAMPLES / "task.json"), "--backoff", "1", "--outage", "2")
         self.assertIn("reserve must be set", self.cli(*live, status=2))
         self.assertIn("max_response must be set", self.cli(*live, "--reserve", "500", status=2))
+        live += ("--reserve", "500", "--max-response", "500")
+        self.assertIn("call_failures must be set", self.cli(*live, status=2))
         self.assertFalse(self.path.exists())
 
     def test_reference_run_with_only_a_token_budget(self):
@@ -109,6 +111,8 @@ class Cli(unittest.TestCase):
             "1",
             "--outage",
             "2",
+            "--call-failures",
+            "3",
             "--measured",
             self.path,
         )

@@ -35,7 +35,7 @@ Search policy does not depend on providers, evaluation or storage. Providers rec
 3. The engine admits work against the shared budget. For each worker round `State` builds a request: a prompt and the files of a private workspace. The provider writes the files into a fresh directory, the agent edits the artifact file in place, and the provider reads that file back. The evaluator scores it on its own pool.
 4. When a milestone is crossed, the current bests are frozen and offered to other tracks. Each receiver is an agent whose workspace holds its track's best and one folder per offer. Receivers decide before their next round.
 5. Results are committed as they complete, so one slow track does not delay the others.
-6. The run stops on an exhausted budget, completed rounds when a round count is set, a pause or an error. Unless paused, the winner is scored on held-out instances when the task provides them, otherwise on the training instances.
+6. A call that fails for infrastructure reasons is held and retried. The run stops on an exhausted budget, completed rounds when a round count is set, a pause or an error, but only pauses while a call is held. Unless paused, the winner is scored on held-out instances when the task provides them, otherwise on the training instances.
 
 Every step passes through `State` and is logged with its effect. A call's start event records its prompt digest and its file manifest as blob digests. Replay repeats the same transitions from the log, rebuilds every request and compares the effects, so an audit makes no provider or evaluator calls.
 
