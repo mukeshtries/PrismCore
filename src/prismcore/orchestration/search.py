@@ -6,6 +6,9 @@ from math import isfinite
 
 from ..workers.protocol import validate_decisions
 
+# The owners of a combination's two candidates: the track's own best, whoever wrote it, and the offered one.
+OURS, OFFER = "OURS", "OFFER"
+
 
 def better(metric, a, b):
     if a is None:
@@ -141,10 +144,10 @@ def decide(track, batch, response, metric):
             other = batch[slot]
             if track.best.artifact == other.artifact:
                 return "redundant"
-            start, ref = track.best, other
+            start, ref, owners = track.best, other, (OURS, OFFER)
             if better(metric, other.score, track.best.score):
-                start, ref = other, track.best
-            track.pair = (start, ref, action["note"])
+                start, ref, owners = other, track.best, (OFFER, OURS)
+            track.pair = (start, ref, action["note"], owners)
             return "combine"
     return "applied"
 
@@ -152,4 +155,4 @@ def decide(track, batch, response, metric):
 def select(track):
     pair = track.pair
     track.pair = None
-    return pair or (track.best, None, None)
+    return pair or (track.best, None, None, None)

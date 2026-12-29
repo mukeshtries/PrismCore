@@ -55,13 +55,13 @@ The framework has no limit on tracks, K, depth, prompt size or artifact size. An
 
 ## Workspaces
 
-Every worker and every receiving orchestrator is an agent in a fresh private directory. Nothing is inlined in a prompt.
+Every worker and every receiving orchestrator is an agent in a fresh private directory. No candidate is inlined in a prompt. Direction calls have no workspace, so the support files a task lists in `statement` are inlined in theirs.
 
 | Call | Workspace |
 |---|---|
 | Worker | The starting candidate at the task's artifact filename, the task's support files, `context/feedback.json` with that candidate's evaluation, and `context/attempts.jsonl` with every earlier attempt of the track, one line each |
-| Worker, combine round | Also `reference/<artifact>`, `reference/record.json` and `reference/note.md` |
-| Receiver | `best/<artifact>` and `best/record.json`, one `offers/<slot>/` folder per offer with the candidate and its `record.json`, and `context/attempts.jsonl` |
+| Worker, combine round | Also `reference/<artifact>`, `reference/record.json` and `reference/note.md`. The prompt says which file is OURS, the track's own best, which is OFFER, and which one to edit |
+| Receiver | `best/<artifact>` and `best/record.json`, one `offers/<slot>/` folder per offer with the candidate and its `record.json`, the task's support files, and `context/attempts.jsonl` |
 
 The worker edits the artifact file in place and ends with a short message holding a summary and the change. The file is read after the call ends and scored. A long or multi-line summary is normalized. A missing, unreadable or oversized artifact is recorded as a failed attempt with the exact reason, which the next round sees in `context/attempts.jsonl`.
 
@@ -106,7 +106,8 @@ A task file is a JSON object.
 | `initial` | The starting candidate |
 | `artifact` | The candidate's filename in a workspace |
 | `artifact_bytes` | Optional size limit for a candidate |
-| `support` | Optional public files placed in every worker workspace, keyed by relative path |
+| `support` | Optional public files placed in every worker and receiver workspace, keyed by relative path |
+| `statement` | The names of the support files that belong to the task statement. Direction calls get their text in the prompt. Required, possibly as `[]`, for a task with support files in a run with orchestrators. List what is needed to understand the problem, not test or checking scripts |
 | `metric` | `min` or `max` |
 | `training`, `heldout` | Instances. Held-out instances never reach an agent |
 | `repeats` | Independent final scoring repeats |

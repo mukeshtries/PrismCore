@@ -289,9 +289,8 @@ class Runtime(unittest.TestCase):
         self.assertEqual(second.files["candidate.json"], "[5,5,2]")
         self.assertEqual(second.prompt, first.prompt)
         self.assertNotEqual(second.prompt, donor.prompt)
-        self.assertEqual(
-            [row["author"] for row in attempts(second.files["context/attempts.jsonl"])], ["1.2", "1.1"]
-        )
+        rows = attempts(second.files["context/attempts.jsonl"])
+        self.assertEqual([row["id"] for row in rows], ["1.2:1", "1.1:1"])
         self.assertFalse(any(path.startswith("reference/") for path in second.files))
 
     def test_no_valid_solution(self):

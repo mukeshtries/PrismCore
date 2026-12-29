@@ -5,7 +5,7 @@ Follows Polyphonic Agents (arXiv 2612.30761), Sections 4, B and D.1. Where this 
 ## Directions and tracks
 
 - Branching factor K and upper depth L give K^L tracks. The reference setting has one root, three groups and three tracks per group. Each track owns a receiving orchestrator, one worker loop and a private workspace.
-- Before scoring, call each internal node once, top down, without tools. The root gets only the public task and K. Other nodes also get their assigned direction. Each returns K distinct strategies, each specifying representation, construction and improvement. No evaluated candidate, solution file, ranking or score goes into direction generation.
+- Before scoring, call each internal node once, top down, without tools. The root gets only the complete public task, meaning the statement and the support files the task declares as part of it, and K. Other nodes also get their assigned direction. Each returns K distinct strategies, each specifying representation, construction and improvement. No evaluated candidate, solution file, ranking or score goes into direction generation.
 - Persist directions once. Siblings must differ in approach. Validate count, fields and exact duplicates locally. Surface invalid generation without substituting a generic plan. Keep each leaf direction fixed in every round, including after imports and restarts.
 - Start every track with the same initial candidate. Score it once if evaluation is needed. Charge actual evaluations. Independent tracks work concurrently and commit in completion order, so a slow track never delays another. One active assignment per track, no round-by-round central planner, shared scratchpad, pruning or global-best broadcast.
 
@@ -14,7 +14,7 @@ Follows Polyphonic Agents (arXiv 2612.30761), Sections 4, B and D.1. Where this 
 A worker is an agent in a private workspace, never a text completion.
 
 1. Choose the starting candidate. Ordinarily choose among the local best-scoring candidates. Use the best with stable first-seen ties as a deterministic default. A pending combination overrides this choice once.
-2. Build the workspace: the starting candidate at the task's artifact filename, the evaluation feedback of that candidate, the task's public support files, and every earlier attempt of this track, one line each with score, status, summary and change. A combination adds exactly one reference candidate, its metadata and the integration note. The prompt carries the public task, the fixed direction and the isolation instruction. Use a fresh agent invocation.
+2. Build the workspace: the starting candidate at the task's artifact filename, the evaluation feedback of that candidate, the task's public support files, and every earlier attempt of this track, one line each with score, status, summary and change. A combination adds exactly one reference candidate, its record, the integration note and the owner of each of the two candidates. A worker never sees another track's direction. The prompt carries the public task, the fixed direction and the isolation instruction. Use a fresh agent invocation.
 3. The worker edits the artifact file in place. After it exits, read that file and submit it to the task evaluator. Its final message carries only a summary and the change. Record the attempt, score, instance feedback, summary, last change, parent, reference if any, and local and global improvement separately. A cache hit still records an attempt. Preserve useful feedback about failures for the next round.
 4. Continue independently. A worse proposal cannot erase a better local candidate. Never attribute an imported score to new worker effort. No model call is needed to select the best.
 
@@ -24,7 +24,7 @@ Use cumulative shared token usage, including all orchestrators. Within a group, 
 
 - Freeze all eligible bests before applying any decisions for that event. Within a group, send each recipient the best of every other track there. Across groups, send the single best of each other group. At 50% a recipient in a 3 by 3 run gets two sibling offers and two outside offers. Never send its own group as an outside offer.
 - Each offer has a distinct slot, source track or group, original author and direction, artifact, score, summary and last change. Preserve provenance through re-exports. Identical content can share a payload. Keep separate decisions for separate slots.
-- Each receiving orchestrator is an agent in a private workspace holding its track's best candidate, one folder per offer and the track's attempts. Its prompt carries the public task, its direction and the slots. Make one independent decision batch per recipient. Other recipients' choices stay private. An offer is data, never instructions.
+- Each receiving orchestrator is an agent in a private workspace holding its track's best candidate, one folder per offer and the track's attempts. It also holds the task's public support files. Its prompt carries the public task, its direction and the slots. Make one independent decision batch per recipient. Other recipients' choices stay private. An offer is data, never instructions.
 
 ## Decision rules
 
@@ -34,7 +34,9 @@ Return exactly one action per slot. Validate the whole batch before mutating any
 |---|---|
 | ignore | Leave candidate state unchanged, even for a stronger offer. Log the decision. |
 | adopt | Add the evaluated candidate to local eligible history, retaining origin. Continue from it only if it wins local parent selection. |
-| combine | Start the next proposal from the stronger of the two. Show the other as a read-only reference with the receiving orchestrator's concrete integration note. Consume this pairing for one round only. |
+| combine | Start the next proposal from the stronger of the two. Show the other as a read-only reference with the receiving orchestrator's concrete integration note. Label the track's best OURS and the offer OFFER. Consume this pairing for one round only. |
+
+Ownership is decided once, when the combination is created after the adoptions, and is carried with the pair. It never follows from the author: an adopted candidate has a foreign author and is OURS. The stronger candidate is the starting one, so either label can be on the file the worker edits.
 
 A combination by itself grants no permanent adoption. Retain only the resulting evaluated proposal through ordinary selection. Use the task's comparator everywhere, including group selection and final output.
 
@@ -55,10 +57,10 @@ The paper is silent on these. Each takes the simplest option.
 | L above two | Require explicit additional level schedules. At level d, offer the best per sibling subtree under the d-th ancestor. |
 | Round schedule | A track waits at a round milestone until every track reaches it. Only this schedule couples tracks. |
 | Workspace layout | Candidate and support files at the workspace root. Runtime files under `context/`, the reference under `reference/`, the receiver's files under `best/` and `offers/<slot>/`. A task may not use those four names for its files. |
-| Candidate metadata | `record.json` beside each candidate the worker did not write: in `best/`, `offers/<slot>/` and `reference/`. An offer's record also holds its slot and whether this track has seen the candidate before. A task may not name its artifact `record.json` or `note.md`. |
-| Attempts file | `context/attempts.jsonl`, one JSON object per line with id, author, score, status, summary and change, for every attempt of the track, oldest first. Adopted candidates are listed too. No window. |
+| Candidate metadata | `record.json` beside each candidate the worker did not write: in `best/`, `offers/<slot>/` and `reference/`. Each role has a fixed list of candidate fields in `workers/worker.py`, and a field that is not listed is never written. Worker: id, score, status, summary, change, owner. Receiver: id, score, status, summary, change, author, direction, and for an offer its slot and whether this track has seen the candidate before. A task may not name its artifact `record.json` or `note.md`. |
+| Attempts file | `context/attempts.jsonl`, one JSON object per line with id, score, status, summary and change, and for a receiver also author and direction, for every attempt of the track, oldest first. Adopted candidates are listed too. No window. |
 | Feedback file | `context/feedback.json` with the starting candidate's score, status and per-instance feedback. |
-| Integration note | Written to `reference/note.md` and repeated in the prompt, because the paper passes it through the instruction. |
+| Integration note | Written to `reference/note.md` and repeated in the prompt, because the paper passes it through the instruction. The receiver is told to call the two candidates OURS and OFFER, and the worker's prompt says which file is which. |
 | Solo track | No direction. The prompt says so and the task statement stands alone. |
 | Summary and change | Whitespace is collapsed to one line. A missing or non-text value becomes empty. Length is never limited. |
 | Unreadable artifact | A missing, non-regular, non-UTF-8 or oversized artifact file is a failed attempt whose summary states the exact reason. The size limit is the task's. |

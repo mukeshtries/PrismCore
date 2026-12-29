@@ -16,15 +16,17 @@ Default CLI execution to offline. Keep live profile selection explicit. Do not s
 
 | Role | Kind | Input | Output |
 |---|---|---|---|
-| root, group | One tool-free call | Public task, K and the assigned direction if any | K directions with representation, construction and improvement |
-| worker | Agent in a private workspace | Prompt with task and direction. Workspace with the starting candidate, its feedback, support files, the track's attempts and an optional reference | The edited artifact file, plus a final message with summary and change |
-| receiver | Agent in a private workspace | Prompt with task, direction, metric and slots. Workspace with the track's best, one folder per offer and the track's attempts | One decision per slot |
+| root, group | One tool-free call | Public task with its declared support files inlined, K and the assigned direction if any. Never a candidate, the initial artifact or a score | K directions with representation, construction and improvement |
+| worker | Agent in a private workspace | Prompt with task and direction. Workspace with the starting candidate, its feedback, support files, the track's attempts and an optional reference. In a combination the prompt names the owner of each file | The edited artifact file, plus a final message with summary and change |
+| receiver | Agent in a private workspace | Prompt with task, direction, metric and slots. Workspace with the track's best, one folder per offer, support files and the track's attempts | One decision per slot |
 
 Only direction generation is tool-free. A worker never returns code in a message.
 
 ## Call boundaries
 
 - Instantiate only the matching template in `src/prismcore/prompts/` and append the isolation instruction to every agent prompt. Keep task text stable.
+- Build every role's request in one place, `Context.request` in `src/prismcore/workers/worker.py`, so every role gets the complete task. Agents get all support files in the workspace. Direction calls have no tools, so the support files listed in the task's `statement` are inlined in their prompt. A run with orchestrators whose task has support files and no `statement` fails before any model call.
+- Build each record from the role's list of candidate fields. An unlisted field stays hidden.
 - No artifact is inlined in a prompt. Each one is a file in the workspace, so neither prompt size nor a history window limits what a track can see.
 - No per-round coordinator, critic, reflection, rewrite or summarization call. Derive context and bookkeeping in code. An agent invocation may contain many provider turns. Count every turn, tool context and billable retry in the usage ledger.
 - Retry only a transient provider failure, with backoff, up to the limits in runtime.md. Charge usage even on failure. A call refused before generating a response costs nothing. A call that produced any message, command or file change was not refused: estimate its missing usage.

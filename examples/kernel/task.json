@@ -8,6 +8,7 @@
     "tests/frozen_problem.py": {"file": "${KERNEL_TAKEHOME}/tests/frozen_problem.py"},
     "tests/submission_tests.py": {"file": "${KERNEL_TAKEHOME}/tests/submission_tests.py"}
   },
+  "statement": ["problem.py"],
   "training": [{"forest_height": 10, "rounds": 16, "batch_size": 256, "checks": 8}],
   "evaluator": {
     "entry": ["${PYTHON}", "driver.py"],

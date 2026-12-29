@@ -186,6 +186,8 @@ class Run:
         resume=False,
         approve=None,
     ):
+        if config.depth:
+            task.check_statement()
         self.store = Store(path, create=not resume)
         self.cfg, self.task = config, task
         self.provider = provider or Scripted(config.seed)

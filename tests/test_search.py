@@ -63,14 +63,14 @@ class Exchange(unittest.TestCase):
                 continue
             decide(self.target, batch, result, "min")
             self.assertEqual(self.target.best.id, expected["local_best"])
-            start, ref, note = select(self.target)
+            start, ref, note, _ = select(self.target)
             self.assertEqual(start.id, expected["start"])
             self.assertEqual(ref and ref.id, expected["reference"])
             if ref:
                 self.assertEqual(note, case["note"])
                 self.assertEqual(ref.author, "B2")
             self.target.record(candidate("new", expected["new_score"]), "min")
-            start, ref, note = select(self.target)
+            start, ref, note, _ = select(self.target)
             self.assertEqual(start.id, expected["next_ordinary_start"])
             self.assertIsNone(ref)
             self.assertIsNone(note)

@@ -4,7 +4,7 @@ Follows Polyphonic Agents (arXiv 2612.30761), Appendix A.2, A.4, A.6 and A.7. Wh
 
 ## Task
 
-A task supplies a public statement, the initial candidate, the candidate's artifact filename, an optional artifact size limit, public support files, a metric with min or max, training instances, optional held-out instances, a final scoring rule and its evaluator. Every limit that applies to a candidate comes from the task. The framework holds none.
+A task supplies a public statement, the initial candidate, the candidate's artifact filename, an optional artifact size limit, public support files and which of them belong to the statement, a metric with min or max, training instances, optional held-out instances, a final scoring rule and its evaluator. Every limit that applies to a candidate comes from the task. The framework holds none.
 
 A task file may reference other files and use `${NAME}` variables, so it can point at a local checkout without copying it. `PYTHON` and `PYTHON_PREFIX` default to the running interpreter.
 

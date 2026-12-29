@@ -74,6 +74,8 @@ class Task:
     artifact: str = "candidate.txt"
     artifact_bytes: int | None = None
     support: dict = field(default_factory=dict)
+    # The support files that belong to the task statement. None means the task does not say.
+    statement: list | None = None
     evaluator: dict | None = None
 
     def __post_init__(self):
@@ -104,12 +106,26 @@ class Task:
                 f"artifact and support files need distinct relative paths outside {RESERVED}, "
                 f"and the artifact may not be named {' or '.join(RECORDS)}"
             )
+        if self.statement is not None and (
+            not isinstance(self.statement, list)
+            or not all(isinstance(name, str) and name in self.support for name in self.statement)
+            or len(set(self.statement)) != len(self.statement)
+        ):
+            raise ValueError("statement must list distinct support files by name")
         if self.evaluator is not None:
             check_evaluator(self.evaluator)
         encode(asdict(self))
 
     def fits(self, artifact):
         return self.artifact_bytes is None or len(artifact.encode()) <= self.artifact_bytes
+
+    def check_statement(self):
+        """Orchestrators have no tools, so the task must say which support files their prompt needs."""
+        if self.support and self.statement is None:
+            raise ValueError(
+                "a run with orchestrators needs the task to declare in 'statement' which support files "
+                f"belong to the task statement (an empty list means none): {', '.join(sorted(self.support))}"
+            )
 
     @property
     def toolchain(self):
