@@ -1,7 +1,6 @@
 """Single entry point for the offline and explicitly opted-in live profiles."""
 
 import argparse
-import os
 import sys
 from dataclasses import asdict
 from pathlib import Path
@@ -89,8 +88,6 @@ def configuration(options):
 def backend(config):
     if not config.live:
         return Scripted(config.seed, compact=config.profile_name == "lean")
-    if not os.getenv("OPENAI_API_KEY"):
-        raise ValueError("live use requires OPENAI_API_KEY in the environment")
     return Codex(config.model, config.effort)
 
 

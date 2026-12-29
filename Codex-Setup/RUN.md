@@ -87,11 +87,23 @@ External checkers are trusted Python source. Treat candidate text as inert data,
 
 ## Explicit live execution
 
-Live use requires a compatible Codex CLI, an API key in the environment, a named profile, an explicit model and a token budget. The following commands use shell variables supplied by the operator. Preview is free. The run command can incur charges.
+Live execution uses the saved ChatGPT subscription login from Codex CLI. Run `codex login status` and confirm it reports `Logged in using ChatGPT`. The adapter requires macOS sandbox-exec, file-based Codex authentication and a model in the local Codex catalog. Use a named profile, an explicit model and a token budget. The following commands use shell variables supplied by the operator. Preview is offline.
 
 ```sh
+codex login status
 python3 -m searchkit preview --live --profile reference --model "$SEARCH_MODEL" --tokens "$SEARCH_TOKENS"
 python3 -m searchkit run runs/live --live --profile reference --model "$SEARCH_MODEL" --tokens "$SEARCH_TOKENS"
 ```
 
-The adapter checks installed flags, disabled features and JSONL event vocabulary before execution. It requests a fresh ephemeral session, a read-only sandbox, disabled web access, integrations and delegation, a role-specific output schema and machine-readable usage. Each invocation has a 300-second process timeout and zero automatic retries. Unexpected tool events invalidate the run. The build used local stand-ins for the process boundary and made zero live calls. The installed Codex CLI 0.180.0 reported unified_exec enabled after a disable request, so this installation fails the live preflight. Actual model behavior and billed usage remain unverified.
+For a single live worker call, use a fresh output path and run the solo profile for one round.
+
+```sh
+python3 -m searchkit run runs/live-smoke --live --profile solo --rounds 1 --model "$SEARCH_MODEL" --effort low --tokens "$SEARCH_TOKENS"
+python3 -m searchkit audit runs/live-smoke
+```
+
+Each invocation uses a fresh workspace, separate CLI home and read-only access to the saved login. The adapter checks login status in that environment and forces ChatGPT authentication. The child environment excludes API keys and external token overrides.
+
+The adapter disables shell_tool, web search, integrations and delegation. It pins a private copy of the selected model metadata with direct tool routing and command execution disabled. The CLI may report unified_exec enabled. The offline preflight inspects the actual tool declarations on a loopback-only stand-in with no credentials or task data. It rejects executable tools and tests that the Plan-only question is unavailable in Default mode.
+
+The live call uses an ephemeral read-only Codex session, role-specific JSON schema and JSONL usage. Unexpected tool events invalidate the run. The adapter allows 300 seconds per process and makes zero automatic retries. The report counts input plus output once, with cached input and reasoning recorded as subsets.
