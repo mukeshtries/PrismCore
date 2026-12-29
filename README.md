@@ -1,6 +1,6 @@
 # PrismCore
 
-PrismCore is a research framework for evaluator-driven search over candidate artifacts, following Polyphonic Agents (arXiv 2612.30761). Independent tracks follow distinct strategies, each worker is an agent that edits a candidate in its own private workspace, a trusted evaluator scores every candidate, and scheduled exchanges let tracks ignore, adopt or combine each other's results.
+PrismCore is a research framework for evaluator-driven search over candidate artifacts .Independent tracks follow distinct strategies, each worker is an agent that edits a candidate in its own private workspace, a trusted evaluator scores every candidate, and scheduled exchanges let tracks ignore, adopt or combine each other's results.
 
 It runs locally, has no runtime dependencies and defaults to a deterministic offline provider that makes no model calls.
 
