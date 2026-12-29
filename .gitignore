@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+.ruff_cache/
+.DS_Store
+/Codex-Setup/runs/
+/Codex-Setup/logs/*
+!/Codex-Setup/logs/verification.json

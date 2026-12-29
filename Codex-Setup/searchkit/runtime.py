@@ -1,0 +1,388 @@
+"""Concurrent dispatch, durable transitions, recovery and read-only audit."""
+
+from copy import deepcopy
+import shutil
+import sys
+import threading
+import time
+import uuid
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from dataclasses import asdict
+from pathlib import Path
+
+from .config import Config
+from .projection import State, preview
+from .provider import Reply, Scripted
+from .storage import Store, digest
+from .task import Evaluator, Scorer, journal
+from .worker import ROOT, TEMPLATES, Context, Worker, encode, parse
+
+
+def identity():
+    files = [
+        "accounting",
+        "config",
+        "projection",
+        "runtime",
+        "storage",
+        "task",
+        "search",
+        "worker",
+        "provider",
+        "codex",
+        "external",
+    ]
+    return dict(
+        environment=[sys.platform, sys.implementation.name, list(sys.version_info[:3])],
+        methods={name: digest((ROOT / "searchkit" / f"{name}.py").read_text()) for name in files},
+        prompts=digest(TEMPLATES),
+    )
+
+
+def transition(state, op, args, results=None):
+    if op == "settle":
+        if results is None or args["eid"] not in results:
+            raise ValueError("missing evaluator journal entry")
+        entry = results[args["eid"]]
+        if digest(entry) != args["entry"]:
+            raise ValueError("evaluation ledger mismatch")
+        return state.settle(args["eid"], entry)
+    if op == "reply":
+        args = dict(args, response=state.store.get(args["response"]))
+    if op in ("start", "reply", "operation", "boundary", "reconfigure"):
+        return getattr(state, op)(**args)
+    raise ValueError(f"unrecognized event {op}")
+
+
+def replay(store, *, incomplete=False, worker=None, approve=None):
+    rows = store.read()
+    if not rows or rows[0][0] != "manifest":
+        raise ValueError("missing manifest")
+    header = rows[0][1]
+    recorded, current = deepcopy(header["identity"]), deepcopy(identity())
+    recorded["methods"].pop("runtime")
+    runtime = current["methods"].pop("runtime")
+    if recorded != current:
+        raise ValueError("incompatible environment or search methods")
+    state = State(store, header, worker, replay=True)
+    claims, results, _ = journal(store)
+    for seq, (op, row) in enumerate(rows[1:], 2):
+        if state.stop and op != "reconfigure":
+            raise ValueError("event after boundary")
+        effect = transition(state, op, row["args"], results)
+        if encode(effect) != encode(row["effect"]):
+            raise ValueError(f"replay mismatch at sequence {seq}")
+    outstanding = set(claims) - state.evaluations.keys()
+    if incomplete and not state.stop:
+        allowed = set(state.pending)
+        if not state.tracks:
+            allowed.add("initial")
+        if state.best:
+            allowed.add(f"final-{state.segment}-{len(state.final)}")
+        if not outstanding <= allowed:
+            raise ValueError("unrelated evaluator journal entry")
+    elif outstanding or state.active or state.pending or not state.stop:
+        raise ValueError("incomplete wake or inconsistent evaluation ledger")
+    if state.violations:
+        raise ValueError(f"isolation violations: {state.violations}")
+    if state.runtime != runtime and not (incomplete and state.stop == "paused" and approve):
+        raise ValueError("runtime change requires explicit approval")
+    return state
+
+
+def audit(path):
+    store = Store(path)
+    with store.lock(shared=True):
+        state = replay(store)
+        for path in store.blobs.iterdir():
+            store.get(path.name)
+        report = state.report()
+        if parse((store.path / "report.json").read_text()) != report:
+            raise ValueError("report mismatch")
+        if report["winner"] and (store.path / "winner.txt").read_text() != report["winner"]["artifact"]:
+            raise ValueError("winner mismatch")
+        return report
+
+
+def pause(path):
+    store = Store(path)
+    try:
+        with store.lock(shared=True):
+            raise ValueError("no active run")
+    except ValueError as exc:
+        if str(exc) != "run is active":
+            raise
+    (store.path / "pause").touch(mode=0o600)
+
+
+def fork(path, destination, **changes):
+    parent = Store(path)
+    if Path(destination).resolve().is_relative_to(parent.path):
+        raise ValueError("fork must be outside the parent")
+    with parent.lock(shared=True):
+        state = replay(parent)
+        if any(t.busy or t.pair for t in state.tracks.values()):
+            raise ValueError("unconsumed assignment or pairing")
+        cfg = Config(**(asdict(state.cfg) | changes))
+        args = dict(config=asdict(cfg), approval="fork", fork=True)
+        effect = state.reconfigure(**args)
+        child = Store(destination, create=True)
+        for name in ("events", "journal"):
+            shutil.copyfile(parent.path / name, child.path / name)
+        shutil.copytree(parent.blobs, child.blobs, dirs_exist_ok=True)
+        child.append("reconfigure", dict(args=args, effect=effect))
+        child.append(
+            "boundary", dict(args=dict(reason="paused", elapsed=0), effect=state.boundary("paused", 0))
+        )
+        save_report(child, state.report())
+        return state.report()
+
+
+def save_report(store, report):
+    for name, data in [
+        ("report.json", encode(report) + "\n"),
+        ("winner.txt", report["winner"]["artifact"] if report["winner"] else None),
+    ]:
+        if data is not None:
+            tmp = store.path / (name + ".tmp")
+            tmp.write_text(data)
+            tmp.replace(store.path / name)
+        elif name == "winner.txt":
+            (store.path / name).unlink(missing_ok=True)
+
+
+class Run:
+    def __init__(
+        self,
+        path,
+        config,
+        task,
+        provider=None,
+        *,
+        scorer=None,
+        worker=None,
+        clock=None,
+        pause_when=None,
+        resume=False,
+        approve=None,
+    ):
+        self.store = Store(path, create=not resume)
+        self.cfg, self.task = config, task
+        self.provider = provider or Scripted(config.seed, compact=config.profile_name == "lean")
+        self.scorer = scorer or Scorer(task)
+        self.worker = worker or Worker(Context(config))
+        self.clock = clock or (time.monotonic if config.live else None)
+        self.pause_when = pause_when
+        self.resuming = resume
+        self.approve = approve
+        self.mutex = threading.RLock()
+        self.cancellations = {}
+        self.pause_time = None
+        self.paused = False
+        self.jobs = {}
+        self.state = None
+
+    @classmethod
+    def resume(cls, path, *, config=None, task=None, **kwargs):
+        store = Store(path)
+        with store.lock(shared=True):
+            state = replay(store, incomplete=True, worker=kwargs.get("worker"), approve=kwargs.get("approve"))
+        return cls(path, config or state.cfg, task or state.task, resume=True, **kwargs)
+
+    def event(self, kind, **args):
+        with self.mutex:
+            if kind == "reply":
+                args["response"] = self.store.put(args["response"])
+            effect = transition(self.state, kind, args, self.evaluator.results if kind == "settle" else None)
+            self.store.append(kind, dict(args=args, effect=effect))
+            if self.pause_when and self.pause_when(self.state):
+                self.paused = True
+            return effect
+
+    def operation(self, actor, op, target, message=""):
+        with self.mutex:
+            wake = next((k for k, (r, *_) in self.state.active.items() if r.actor == actor), None)
+            result = self.event("operation", actor=actor, op=op, target=target, message=message, wake=wake)
+            if result["allowed"] and op == "stop":
+                self.cancellations[wake].set()
+            return result["allowed"]
+
+    def open(self):
+        if self.cfg.live == self.provider.simulated:
+            raise ValueError("provider mode mismatch")
+        if self.cfg.live and not self.provider.ready:
+            self.provider.preflight()
+        if self.resuming:
+            state = replay(self.store, incomplete=True, worker=self.worker, approve=self.approve)
+            state.replay = False
+            if state.finished:
+                raise ValueError("run already finished")
+            if state.header["evaluator"] != self.scorer.identity or state.task != self.task:
+                raise ValueError("incompatible evaluator or task")
+            if not state.stop and (state.cfg != self.cfg or state.provider != self.provider.identity):
+                raise ValueError("recover incomplete run before changing settings")
+            self.state = state
+            if state.stop:
+                self.event(
+                    "reconfigure",
+                    config=asdict(self.cfg),
+                    approval=self.approve,
+                    fork=False,
+                    provider=self.provider.identity,
+                    runtime=identity()["methods"]["runtime"],
+                )
+        else:
+            header = dict(
+                run_id=uuid.uuid4().hex,
+                config=asdict(self.cfg),
+                task=asdict(self.task),
+                identity=identity(),
+                provider=self.provider.identity,
+                evaluator=self.scorer.identity,
+                preview=preview(self.cfg),
+                limits=dict(
+                    max_artifact_bytes=65536,
+                    max_tracks=256,
+                    assignment_rounds=1,
+                    provider_retries=0,
+                    private_artifacts="inline",
+                    scheduling="ordered" if self.cfg.ordered else "completion",
+                ),
+            )
+            self.store.append("manifest", header)
+            self.state = State(self.store, header, self.worker)
+
+    def elapsed(self, duration=0):
+        if self.clock:
+            return max(self.state.budget.elapsed, self.clock() - self.start_time)
+        return self.state.budget.elapsed + duration
+
+    def poll(self):
+        if (self.store.path / "pause").exists():
+            self.paused = True
+        if self.clock and self.elapsed() >= self.cfg.wall:
+            self.state.budget.elapsed = self.elapsed()
+        if self.paused and self.pause_time is None:
+            self.pause_time = time.monotonic()
+        if (
+            (self.cfg.hard and self.state.budget.stop)
+            or self.state.error == "isolation"
+            or (self.pause_time is not None and time.monotonic() - self.pause_time >= 0.25)
+        ):
+            for cancel in self.cancellations.values():
+                cancel.set()
+
+    def call(self, request, cancel):
+        try:
+            request = deepcopy(request)
+            result = (
+                self.worker.generate(self.provider, request, cancel)
+                if request.role == "worker"
+                else self.provider.call(request, cancel)
+            )
+            encode(asdict(result))
+            return result
+        except Exception as exc:
+            return Reply(error="provider failure", diagnostic=str(exc))
+
+    def submit(self, eid, artifact, split="training", repeat=None):
+        future = self.evaluator.submit(eid, artifact, split, repeat=repeat)
+        self.jobs[future] = ("settle", eid)
+
+    def settle(self, eid):
+        self.event("settle", eid=eid, entry=digest(self.evaluator.results[eid]))
+
+    def receive(self, call, reply):
+        effect = self.event("reply", call=call, response=asdict(reply), elapsed=self.elapsed(reply.duration))
+        if effect.get("evaluation"):
+            eid = effect["evaluation"]
+            self.submit(eid, self.state.pending[eid][0])
+
+    def dispatch(self, pool):
+        s = self.state
+        if self.paused or s.error or s.budget.stop:
+            return
+        if not s.tracks and s.next_node() is None and not self.jobs:
+            self.submit("initial", self.task.initial)
+            return
+        for role, actor in s.ready():
+            if len(self.jobs) >= self.cfg.parallel or self.paused:
+                break
+            key = s.budget.calls + len(s.active) + 1
+            key = f"{s.segment}-{key}"
+            if not s.budget.can_admit(key):
+                break
+            effect = self.event("start", call=key, role=role, actor=actor)
+            if effect["status"] != "started":
+                break
+            request = s.active[key][0]
+            self.cancellations[key] = threading.Event()
+            self.jobs[pool.submit(self.call, request, self.cancellations[key])] = ("reply", key)
+
+    def drain_one(self):
+        if self.cfg.ordered:
+            future = next(iter(self.jobs))
+            if not wait([future], timeout=0.05).done:
+                return
+        else:
+            done = wait(self.jobs, timeout=0.05, return_when=FIRST_COMPLETED).done
+            if not done:
+                return
+            future = next(iter(done))
+        op, key = self.jobs.pop(future)
+        result = future.result()
+        if op == "reply":
+            self.receive(key, result)
+            self.cancellations.pop(key)
+        else:
+            self.settle(key)
+
+    def recover(self):
+        s = self.state
+        for eid, (artifact, *_) in list(s.pending.items()):
+            self.submit(eid, artifact)
+        for call in list(s.active):
+            self.receive(call, Reply(error="interrupted", duration=0))
+        if not s.tracks and "initial" in self.evaluator.claims:
+            self.submit("initial", self.task.initial)
+
+    def finish(self):
+        s = self.state
+        reason = s.error or s.budget.stop or ("paused" if self.paused else "rounds")
+        if reason != "paused" and s.best and not s.violations:
+            split = "heldout" if s.task.heldout else "training"
+            for n in range(len(s.final), s.task.repeats):
+                eid = f"final-{s.segment}-{n}"
+                repeat = (s.segment - 1) * s.task.repeats + n
+                self.evaluator.submit(eid, s.best.artifact, split, repeat=repeat).result()
+                self.settle(eid)
+                if s.error:
+                    reason = s.error
+                    break
+        if hasattr(self.scorer, "intact") and not self.scorer.intact():
+            reason = "isolation"
+        self.event("boundary", reason=reason, elapsed=self.elapsed())
+        (self.store.path / "pause").unlink(missing_ok=True)
+        report = s.report()
+        save_report(self.store, report)
+        return report
+
+    def execute(self):
+        with self.store.lock():
+            self.open()
+            s = self.state
+            self.start_time = self.clock() - s.budget.elapsed if self.clock else 0
+            start = len(s.evaluations) - len(s.eval_ids)
+            with Evaluator(
+                self.store, self.task, self.scorer, self.cfg.evaluations, self.cfg.parallel, start
+            ) as ev:
+                self.evaluator = ev
+                with ThreadPoolExecutor(self.cfg.parallel) as pool:
+                    self.recover()
+                    while True:
+                        self.poll()
+                        self.dispatch(pool)
+                        if not self.jobs:
+                            break
+                        self.drain_one()
+                return self.finish()

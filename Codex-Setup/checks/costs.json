@@ -1,0 +1,30 @@
+{
+  "scope": "Offline simulated inputs. Successful calls. No retries.",
+  "call_counts": [
+    {"case":"reference_startup", "root":1, "group":3, "worker":0, "receiver":0},
+    {"case":"reference_ordinary_round_only", "root":0, "group":0, "worker":9, "receiver":0},
+    {"case":"reference_half_exchange_only", "root":0, "group":0, "worker":0, "receiver":9, "offer_slots":36},
+    {"case":"reference_all_exchanges_only", "root":0, "group":0, "worker":0, "receiver":99, "offer_slots":216},
+    {"case":"solo_three_rounds_including_startup", "root":0, "group":0, "worker":3, "receiver":0}
+  ],
+  "usage_fixture": {
+    "token_limit":10000,
+    "calls":[
+      {"role":"root", "count":1, "input":80, "cached_input_subset":0, "output":20, "reasoning_subset":5},
+      {"role":"group", "count":3, "input":80, "cached_input_subset":40, "output":20, "reasoning_subset":7},
+      {"role":"worker", "count":9, "input":50, "cached_input_subset":30, "output":50, "reasoning_subset":25},
+      {"role":"receiver", "count":9, "input":15, "cached_input_subset":0, "output":5, "reasoning_subset":0}
+    ],
+    "expected_cumulative_after_each_row":[100,400,1300,1480],
+    "expected_milestones_percent":[10],
+    "expected_total_invocations":22
+  },
+  "evaluation_cache": {
+    "per_candidate_training_instances":3,
+    "submission_content_ids":["P","Q","P","P","R","Q"],
+    "expected_submission_events":6,
+    "expected_unique_candidates":3,
+    "expected_instance_evaluations":9,
+    "expected_cache_hits":3
+  }
+}

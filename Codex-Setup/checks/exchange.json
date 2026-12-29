@@ -1,0 +1,44 @@
+{
+  "metric": "min",
+  "budget_tokens": 10000,
+  "receiver": "A1",
+  "snapshot": {
+    "A1": 104, "A2": 111, "A3": 109,
+    "B1": 106, "B2": 97, "B3": 121,
+    "C1": 99, "C2": 108, "C3": 89
+  },
+  "expected_milestones_percent": [10, 20, 25, 30, 40, 50, 60, 70, 75, 80, 90],
+  "crossings": [
+    {"before": 998, "after": 999, "batches": []},
+    {"before": 999, "after": 1000, "batches": [["A2", "A3"]]},
+    {"before": 1000, "after": 1010, "batches": []},
+    {"before": 2499, "after": 2501, "batches": [["B2", "C3"]]},
+    {"before": 4999, "after": 5000, "batches": [["A2", "A3", "B2", "C3"]]},
+    {"before": 1800, "after": 3100, "batches": [["A2", "A3"], ["B2", "C3"], ["A2", "A3"]]},
+    {"before": 9999, "after": 10000, "batches": []}
+  ],
+  "at_half": [
+    {
+      "actions": {"A2":"ignore", "A3":"ignore", "B2":"adopt", "C3":"combine"},
+      "note": "Add B2's local repair to C3's construction.",
+      "expected": {"local_best":"B2", "start":"C3", "reference":"B2", "new_score":101, "next_ordinary_start":"B2"}
+    },
+    {
+      "actions": {"A2":"adopt", "A3":"ignore", "B2":"combine", "C3":"adopt"},
+      "note": "Transfer B2's repair into C3.",
+      "expected": {"local_best":"C3", "start":"C3", "reference":"B2", "new_score":87, "next_ordinary_start":"new"}
+    },
+    {
+      "actions": {"A2":"adopt", "A3":"ignore", "B2":"ignore", "C3":"ignore"},
+      "expected": {"local_best":"A1", "start":"A1", "reference":null, "new_score":103, "next_ordinary_start":"new"}
+    },
+    {
+      "actions": {"A2":"adopt", "A3":"ignore", "B2":"combine", "C3":"combine"},
+      "expected": {"reject_batch":true, "unchanged":true}
+    }
+  ],
+  "max_case": {
+    "metric":"max", "local":0.52, "adopt":0.61, "combine":0.59,
+    "expected_start":0.61, "expected_reference":0.59
+  }
+}
