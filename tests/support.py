@@ -11,7 +11,7 @@ from prismcore.evaluation.external import External
 from prismcore.evaluation.task import Task
 from prismcore.providers.base import Reply
 from prismcore.providers.codex import Codex
-from prismcore.serialization import parse
+from prismtrace.serialization import parse
 
 PYTHON = str(Path(sys.executable).resolve())
 PREFIX = str(Path(sys.base_prefix).resolve())

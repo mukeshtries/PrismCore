@@ -1,6 +1,6 @@
 # Usage guide
 
-Use Python 3.11 or later on a POSIX system. Install the package with `pip install -e .` and run these commands from the repository root. The package uses only the standard library. The built-in task runs in process. Tasks with their own evaluator, and live execution, require macOS with `/usr/bin/sandbox-exec`.
+Use Python 3.11 or later on a POSIX system. Install both packages with `pip install -e .` and `pip install -e ./prismtrace`, and run these commands from the repository root. The package uses only the standard library. The built-in task runs in process. Tasks with their own evaluator, and live execution, require macOS with `/usr/bin/sandbox-exec`.
 
 ## Offline quick start
 
@@ -66,6 +66,36 @@ Every worker and every receiving orchestrator is an agent in a fresh private dir
 The worker edits the artifact file in place and ends with a short message holding a summary and the change. The file is read after the call ends and scored. A long or multi-line summary is normalized. A missing, unreadable or oversized artifact is recorded as a failed attempt with the exact reason, which the next round sees in `context/attempts.jsonl`.
 
 Tool use is normal and recorded with each reply. At the end of each segment the access audit lists every recorded command that named a path or URL outside its workspace or was denied by the sandbox, with the command as evidence. It is a report only. It reads command text, so it can list a path that was only mentioned and miss one that was computed.
+
+## Trace and stage files
+
+`prismcore run` and `prismcore resume` record this as they work, with no extra option. It is an observation only: scores, budget, resume, fork and audit do not read it. If recording or reporting fails, the reason is printed once on stderr and the run continues.
+
+The `trace` stream holds what the event log does not:
+
+- **Code versions.** While a worker call runs, its workspace is read about ten times a second. Each changed text file is stored in full, and the final state always is. `.tmp`, `__pycache__`, binaries and links are skipped. A version that is replaced within about a tenth of a second can be missed. A scratch file above 8 MiB is recorded with its size and without its content. The candidate has no limit.
+- **Ideas.** The worker is asked to write `ideas.md` before its first edit. It is stored like any other version. Nothing checks that the worker did it.
+- **Scoring.** The start and end time of each evaluation. A cached result is not scored again and has no times.
+
+Each try of a call has its own number, starting at 1. A `content` digest names a file in `trace_blobs/`, which holds the text as a JSON string.
+
+When a run ends or pauses, it writes these files to `<run>/prismtrace/`. After a kill, or to build them again, use `prismtrace report RUN`.
+
+| File | Records |
+|---|---|
+| `directions` | One per attempt with the track's best so far. `tracks` has totals and the direction. `similarity` compares the bests of every two tracks at each milestone |
+| `worker_rounds` | One per attempt: parent, reference, score change, lines changed, whether the artifact is the parent's or an earlier candidate's |
+| `worker_behaviour` | One per try: commands, tool events, versions, ideas, final state, and whether it timed out or was interrupted |
+| `parent_selection` | One per worker call: the parent, how often the track has used it, and rounds in a row without a gain. `parents` has totals |
+| `exchanges` | One per offered slot: own best, offer, action, and the score of the round that followed. `unserved` lists offers no receiver saw |
+| `evaluator` | One per evaluation with its instance scores and times. `instances` has the range of each training instance. `noise` is the spread of the final repeats, null with fewer than two |
+| `budget` | One per charged try, with totals by role and track and the tokens spent since the last improvement |
+
+- `tokens` is the run's total at that moment. A fork starts again at zero. In `budget`, `segment` counts forks from 1 and the totals cover the last segment.
+- A value that was not recorded is null. A try that was killed has null commands, because its transcript was lost.
+- `score_change` is the new score minus the parent's, so an improvement is negative when the metric is `min`.
+- Lines are compared as a set with counts. A moved line is not a change, and a one-line artifact shares either all of its lines or none. `lines_in_common` runs from 0 to 1.
+- `events` is the length of the event log the file was built from.
 
 ## Pause, resume and fork
 

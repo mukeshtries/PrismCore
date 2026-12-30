@@ -6,31 +6,37 @@ import sys
 import threading
 import time
 import uuid
+from collections import Counter
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from copy import deepcopy
 from dataclasses import asdict
 from importlib.resources import files
 from pathlib import Path
 
+from prismtrace import stages, trace
+from prismtrace.capture import Tracer
+from prismtrace.serialization import digest, encode, parse
+from prismtrace.storage import Store
+
 from ..config import Config
 from ..evaluation.evaluator import Evaluator, dedicated, journal
 from ..evaluation.scoring import Scorer
+from ..evaluation.task import IDEAS
 from ..orchestration.planning import preview
 from ..providers.base import HELD, Reply, fault_of, unstarted
 from ..providers.scripted import Scripted
-from ..serialization import digest, encode, parse
-from ..storage import Store
 from ..workers.protocol import text
 from ..workers.worker import TEMPLATES
 from .state import State
 
 # Sources whose contents identify the search method. A run replays only against matching digests.
 # A changed "runtime" entry can be approved explicitly when resuming.
+# A path is relative to prismcore unless it names another package before a colon.
 METHODS = {
     "config": "config.py",
     "process": "process.py",
-    "serialization": "serialization.py",
-    "storage": "storage.py",
+    "serialization": "prismtrace:serialization.py",
+    "storage": "prismtrace:storage.py",
     "search": "orchestration/search.py",
     "planning": "orchestration/planning.py",
     "protocol": "workers/protocol.py",
@@ -50,11 +56,15 @@ METHODS = {
 }
 
 
+def source(path):
+    package, _, name = path.rpartition(":")
+    return (files(package or "prismcore") / name).read_text()
+
+
 def identity():
-    package = files("prismcore")
     return dict(
         environment=[sys.platform, sys.implementation.name, list(sys.version_info[:3])],
-        methods={name: digest((package / path).read_text()) for name, path in METHODS.items()},
+        methods={name: digest(source(path)) for name, path in METHODS.items()},
         prompts=digest(TEMPLATES),
     )
 
@@ -155,6 +165,9 @@ def fork(path, destination, **changes):
             "boundary", dict(args=dict(paused=True, elapsed=0), effect=state.boundary(paused=True, elapsed=0))
         )
         save_report(child, state.report())
+        with Tracer().guarded():
+            trace.copy(parent.path, child.path)
+        stages.write(child.path, Tracer().guarded)
         return state.report()
 
 
@@ -200,6 +213,8 @@ class Run:
         self.mutex = threading.RLock()
         self.cancellations = {}
         self.started = {}
+        self.tries = Counter()
+        self.tracer = Tracer()
         self.pause_time = None
         self.paused = False
         self.jobs = {}
@@ -306,14 +321,16 @@ class Run:
     def home(self, call):
         return self.store.path / "calls" / call
 
-    def call(self, request, cancel, root):
+    def call(self, request, cancel, root, number):
         try:
             request = deepcopy(request)
-            result = (
-                self.state.worker.generate(self.provider, request, cancel, root)
-                if request.role == "worker"
-                else self.provider.call(request, cancel, root)
-            )
+            if request.role == "worker":
+                labels = {"call": root.name, "try": number, "track": request.actor, "round": request.round}
+                files = dict(request.files)
+                with self.tracer.watch(root / "work", files, request.artifact, IDEAS, labels):
+                    result = self.state.worker.generate(self.provider, request, cancel, root)
+            else:
+                result = self.provider.call(request, cancel, root)
             encode(asdict(result))
             return result
         except Exception as exc:
@@ -413,7 +430,9 @@ class Run:
         self.started[key] = time.monotonic()
         root = self.home(key)
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self.watch(pool.submit(self.call, request, self.cancellations[key], root), ("reply", key))
+        self.tries[key] += 1
+        job = pool.submit(self.call, request, self.cancellations[key], root, self.tries[key])
+        self.watch(job, ("reply", key))
 
     def drain_one(self):
         if self.cfg.ordered:
@@ -443,11 +462,12 @@ class Run:
         s = self.state
         for eid, (artifact, *_) in list(s.pending.items()):
             self.submit(eid, artifact)
-        began = {
-            row["args"]["call"]: row["args"].get("began") or row["effect"].get("began")
-            for op, row in self.store.read()
-            if op in ("start", "retry")
-        }
+        began = {}
+        for op, row in self.store.read():
+            if op in ("start", "retry"):
+                call = row["args"]["call"]
+                began[call] = row["args"].get("began") or row["effect"].get("began")
+                self.tries[call] += 1
         self.recovering = True
         try:
             for call in list(s.active):
@@ -477,6 +497,7 @@ class Run:
         (self.store.path / "pause").unlink(missing_ok=True)
         report = s.report()
         save_report(self.store, report)
+        stages.write(self.store.path, self.tracer.guarded)
         return report
 
     def execute(self):
@@ -487,6 +508,7 @@ class Run:
             self.agents = self.cfg.parallel or len(s.tree.leaves)
             self.start_time = self.clock() - s.budget.elapsed if self.clock else 0
             start = len(s.evaluations) - len(s.eval_ids)
+            self.tracer = Tracer(self.store.path, lambda: self.state.budget.tokens)
             with Evaluator(
                 self.store,
                 self.task,
@@ -495,6 +517,7 @@ class Run:
                 self.cfg.evaluation_parallel,
                 start,
                 cores,
+                self.tracer,
             ) as ev:
                 self.evaluator = ev
                 with ThreadPoolExecutor(self.agents) as pool:

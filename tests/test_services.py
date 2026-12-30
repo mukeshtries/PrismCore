@@ -9,7 +9,7 @@ from prismcore.evaluation.evaluator import Evaluator, dedicated
 from prismcore.evaluation.scoring import Result, Scorer, checked
 from prismcore.evaluation.task import Task, demo
 from prismcore.runtime.accounting import Budget
-from prismcore.storage import Store
+from prismtrace.storage import Store
 from tests import FIXTURES
 from tests.support import offline
 

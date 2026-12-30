@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Local, evaluator-driven search over candidate artifacts"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = []
+dependencies = ["prismtrace @ {root:uri}/prismtrace"]
 keywords = ["search", "optimization", "agents", "llm", "research"]
 classifiers = [
     "Development Status :: 3 - Alpha",
@@ -31,6 +31,9 @@ Repository = "https://github.com/mukeshtries/PrismCore"
 [project.scripts]
 prismcore = "prismcore.cli:main"
 
+[tool.hatch.metadata]
+allow-direct-references = true
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/prismcore"]
 
@@ -39,7 +42,7 @@ include = ["/src", "/tests", "/docs", "/examples"]
 
 [tool.ruff]
 line-length = 110
-src = ["src", "tests"]
+src = ["src", "tests", "prismtrace/src"]
 
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F", "I"]

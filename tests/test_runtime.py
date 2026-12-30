@@ -11,7 +11,7 @@ from prismcore.orchestration.planning import preview
 from prismcore.providers.base import Reply
 from prismcore.providers.scripted import Scripted
 from prismcore.runtime.engine import Run, audit
-from prismcore.storage import Store
+from prismtrace.storage import Store
 from tests import EXAMPLES, FIXTURES
 from tests.support import attempts, decisions, edit, external, ignore_all, offline, records, reply, workspaces
 

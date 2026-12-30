@@ -8,7 +8,9 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import asdict
 
-from ..serialization import digest
+from prismtrace.capture import Tracer
+from prismtrace.serialization import digest
+
 from .scoring import Result, checked, failure
 
 
@@ -69,7 +71,8 @@ def journal(store):
 class Evaluator:
     """Evaluations run on their own pool, separate from agent calls, one per reserved core."""
 
-    def __init__(self, store, task, scorer, limit, parallel=1, start=0, cores=None):
+    def __init__(self, store, task, scorer, limit, parallel=1, start=0, cores=None, tracer=None):
+        self.tracer = tracer or Tracer()
         self.store, self.task, self.scorer, self.limit = store, task, scorer, limit
         self.lock = threading.RLock()
         self.claims, self.results, owners = journal(store)
@@ -110,7 +113,8 @@ class Evaluator:
 
     def evaluate(self, eid, artifact, instances):
         try:
-            result = self.scorer.score(artifact, instances)
+            with self.tracer.scoring(eid):
+                result = self.scorer.score(artifact, instances)
             # Only the evaluator's own digest check may report tampering.
             if not (isinstance(result, Result) and result.status == "tampered"):
                 result = checked(result, len(instances))

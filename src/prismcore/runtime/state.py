@@ -3,12 +3,13 @@
 from dataclasses import asdict
 from math import isfinite
 
+from prismtrace.serialization import digest
+
 from ..config import Config
 from ..evaluation.evaluator import evaluation_key
 from ..evaluation.task import Task
 from ..orchestration.search import Candidate, Schedule, Track, Tree, better, decide
 from ..providers.base import HELD, Reply, fault_of
-from ..serialization import digest
 from ..workers.protocol import directions, text
 from ..workers.worker import Context, Worker
 from . import access

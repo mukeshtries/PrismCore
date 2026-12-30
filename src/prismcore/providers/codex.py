@@ -19,8 +19,9 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from prismtrace.serialization import encode, parse
+
 from ..process import kill
-from ..serialization import encode, parse
 from ..workers.protocol import schema
 from ..workers.protocol import text as one_line
 from .base import Reply, collect, prepare, unstarted

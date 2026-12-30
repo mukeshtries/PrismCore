@@ -22,9 +22,19 @@
 | `runtime.state` | State machine shared by execution and replay, and report generation |
 | `runtime.accounting` | Shared budget and usage estimates |
 | `runtime.access` | Observational audit of recorded commands |
-| `storage` | Append-only, hash-linked logs and content-addressed blobs |
-| `serialization`, `process` | Canonical JSON, digests and stopping a process with everything it started |
+| `process` | Stopping a process with everything it started |
 | `prompts/` | Prompt templates, one per role type, and the isolation instruction |
+
+PrismTrace is a separate package in `prismtrace/`. PrismCore imports it, never the reverse.
+
+| Module | Responsibility |
+|---|---|
+| `prismtrace.storage` | Append-only, hash-linked logs and content-addressed blobs |
+| `prismtrace.serialization` | Canonical JSON and digests |
+| `prismtrace.trace` | The `trace` stream and its contents |
+| `prismtrace.capture` | Watches worker workspaces and times evaluations during a run. Never raises into the run |
+| `prismtrace.stages` | Builds the stage files from a run directory alone |
+| `prismtrace.cli` | `prismtrace report` |
 
 Search policy does not depend on providers, evaluation or storage. Providers receive one private request and never hold a run or evaluator handle. Framework code holds no task-specific limit: limits come from the task, the run configuration or the paper.
 
@@ -41,6 +51,8 @@ Every step passes through `State` and is logged with its effect. A call's start 
 
 Each segment ends with two checks. The access audit lists recorded commands that reached outside their workspace. It is a report and changes nothing. The evaluator's files are compared with their recorded digests, and a mismatch is the only thing that invalidates results.
 
+Replay, resume, fork and audit read `events`, `journal` and `blobs/` only. The trace has its own directory for contents, so nothing that happens to it can affect them.
+
 ## Run directory
 
 | Path | Contents |
@@ -48,9 +60,12 @@ Each segment ends with two checks. The access audit lists recorded commands that
 | `events` | Ordered, hash-linked state transitions |
 | `journal` | Independent evaluator ledger |
 | `blobs/` | Prompts, workspace files, replies with their tool events, artifacts and results by digest |
+| `trace` | Hash-linked record of code versions and scoring times |
+| `trace_blobs/` | The contents that `trace` refers to, by digest |
+| `prismtrace/` | One JSON file per search stage |
 | `report.json` | Deterministic run report |
 | `winner.txt` | Best eligible artifact, if any |
 
 ## Method identity
 
-A manifest records digests of the prompts and of the source files listed in `METHODS` in `runtime/engine.py`. Audit, resume and fork reject a run whose search methods or Python environment differ, so audit a run with the version that created it. A changed `runtime/engine.py` alone can be approved with `resume --approve` on a paused run. Add any new module that affects search behavior to `METHODS`.
+A manifest records digests of the prompts and of the source files listed in `METHODS` in `runtime/engine.py`. Audit, resume and fork reject a run whose search methods or Python environment differ, so audit a run with the version that created it. `storage.py` and `serialization.py` of PrismTrace are listed because replay depends on them. Its other modules only observe, so they are not. A changed `runtime/engine.py` alone can be approved with `resume --approve` on a paused run. Add any new module that affects search behavior to `METHODS`.

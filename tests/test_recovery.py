@@ -10,7 +10,7 @@ from prismcore.evaluation.task import demo
 from prismcore.providers.base import Reply
 from prismcore.providers.scripted import Scripted
 from prismcore.runtime.engine import Run, audit, fork, pause
-from prismcore.storage import Store
+from prismtrace.storage import Store
 from tests.support import decisions, edit, offline, records, reply, workspaces
 
 

@@ -6,8 +6,9 @@ import sys
 import tempfile
 from pathlib import Path
 
+from prismtrace.serialization import digest, encode, parse
+
 from ..process import kill
-from ..serialization import digest, encode, parse
 from . import sandbox
 from .scoring import Result, checked, failure
 

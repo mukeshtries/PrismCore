@@ -34,8 +34,8 @@ from prismcore.providers.codex import (
 from prismcore.providers.scripted import Scripted
 from prismcore.runtime.accounting import Budget
 from prismcore.runtime.engine import Run, audit
-from prismcore.storage import Store
 from prismcore.workers.protocol import schema
+from prismtrace.storage import Store
 from tests import EXAMPLES, responses
 from tests.support import PER_INSTANCE, PREFIX, PYTHON, external, nested_sandbox, offline, stub, workspaces
 

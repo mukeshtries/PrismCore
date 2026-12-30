@@ -6,7 +6,8 @@ import tempfile
 from pathlib import Path
 from statistics import median
 
-from ..serialization import digest, encode, parse
+from prismtrace.serialization import digest, encode, parse
+
 from .base import Reply, collect, prepare, unstarted
 
 FAMILIES = (

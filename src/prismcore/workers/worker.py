@@ -7,9 +7,10 @@ the same prompt and files and compares them with what was stored.
 import re
 from importlib.resources import files
 
+from prismtrace.serialization import encode
+
 from ..orchestration.search import OFFER, OURS, select
 from ..providers.base import Request
-from ..serialization import encode
 from .protocol import DIRECTION
 
 PROMPTS = files("prismcore") / "prompts"

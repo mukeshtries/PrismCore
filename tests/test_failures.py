@@ -17,7 +17,7 @@ from prismcore.evaluation.task import demo
 from prismcore.providers.base import Reply, Request
 from prismcore.providers.scripted import Scripted
 from prismcore.runtime.engine import Run, audit, pause
-from prismcore.storage import Store
+from prismtrace.storage import Store
 from tests.support import decisions, edit, live, offline, records, reply, stub, workspaces
 
 ROOT = Path(__file__).parents[1]

@@ -27,7 +27,10 @@ cd PrismCore
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -e .
+pip install -e ./prismtrace
 ```
+
+The repository holds two packages. PrismCore needs PrismTrace, so the first command installs both. The second makes PrismTrace editable too, so that a change to it takes effect without installing again.
 
 ## Quick start
 
@@ -60,6 +63,9 @@ Each run needs a new output directory. Runs contain task and evaluator records, 
 | `fork` | Branch a clean prefix into an independent budget |
 | `audit` | Verify a run without calling a provider or evaluator |
 | `report` | Print the saved report |
+| `prismtrace report` | Rebuild the stage files of a run that is not active |
+
+A run also records what its workers did and writes one JSON file per search stage to `<run>/prismtrace/`. See [stage files](docs/usage.md#trace-and-stage-files).
 
 Use `prismcore <command> --help` for all options.
 
@@ -83,7 +89,9 @@ Live model calls happen only with `--live`, a named profile, an explicit model, 
 
 ```sh
 pip install -e ".[dev]"
+pip install -e ./prismtrace
 python -m unittest discover
+python -m unittest discover -s prismtrace/tests
 ruff check .
 ruff format --check .
 ```

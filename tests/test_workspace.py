@@ -13,7 +13,7 @@ from prismcore.providers.base import Reply
 from prismcore.providers.scripted import Scripted
 from prismcore.runtime import access
 from prismcore.runtime.engine import Run, audit
-from prismcore.storage import Store
+from prismtrace.storage import Store
 from tests.support import attempts, decisions, edit, offline, records, reply, workspaces
 
 MARK = re.compile(r"MARK<([\d.]+):\d+>")
