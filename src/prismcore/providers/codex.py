@@ -521,7 +521,12 @@ class Codex:
             # Agent commands can write only inside the workspace, so their temporary files live there.
             scratch = work / ".tmp"
             folders = [str(Path(p) / "bin") for p in self.toolchain if (Path(p) / "bin").is_dir()]
-            env = dict(HOME=str(work), TMPDIR=str(scratch), PATH=":".join([*folders, "/usr/bin", "/bin"]))
+            env = dict(
+                HOME=str(work),
+                TMPDIR=str(scratch),
+                TMPPREFIX=str(scratch / "zsh"),  # zsh uses this, not TMPDIR, for heredocs.
+                PATH=":".join([*folders, "/usr/bin", "/bin"]),
+            )
         else:
             # The outer sandbox cannot query the user's keychain. Use macOS's public CA bundle for TLS.
             scratch = private / "tmp"
@@ -694,6 +699,13 @@ class Codex:
             if result.returncode or result.stdout.strip() != "written":
                 fail("cannot write inside the workspace", result)
             (work / "probe.txt").unlink()
+            if Path("/bin/zsh").exists():
+                # zsh, the macOS default, writes each heredoc to a temporary file first.
+                result = inside("/bin/zsh", "-c", "cat > heredoc.txt <<'EOF'\nwritten\nEOF")
+                file = work / "heredoc.txt"
+                if result.returncode or not file.is_file() or file.read_text() != "written\n":
+                    fail("cannot write a file with a zsh heredoc inside the workspace", result)
+                file.unlink()
             # head -c 0 opens a file without reading it, so nothing private is ever printed.
             hidden = [private] + ([self.auth] if self.port is None else [])
             for path in hidden:

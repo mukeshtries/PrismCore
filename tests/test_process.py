@@ -490,7 +490,7 @@ class Adapter(unittest.TestCase):
                 self.assertEqual(cmd[0], str(provider.binary))
                 private = {"HOME", "CODEX_HOME", "TMPDIR", "PATH"}
                 if agent:
-                    self.assertEqual(set(env), private)
+                    self.assertEqual(set(env), private | {"TMPPREFIX"})
                     self.assertEqual(env["HOME"], str(work))
                 else:
                     self.assertEqual(set(env), private | {"SSL_CERT_FILE"})
@@ -498,6 +498,13 @@ class Adapter(unittest.TestCase):
             # Only the workspace outlives a try. The saved login itself is untouched.
             self.assertEqual([p.name for p in root.iterdir()], ["work"])
             self.assertEqual(provider.auth.read_text(), "fake login")
+
+    def test_agent_heredocs_use_the_workspace(self):
+        # zsh ignores TMPDIR for heredocs and puts their temporary files at TMPPREFIX.
+        with self.provider("").session(self.root / "session", "worker", True) as (_, env, work):
+            prefix = Path(env["TMPPREFIX"])
+            self.assertIn(work, prefix.parents)
+            self.assertTrue(prefix.parent.is_dir())
 
     @unittest.skipUnless(sys.platform == "darwin", "sandbox-exec is part of macOS")
     def test_only_direction_calls_use_the_outer_sandbox(self):
