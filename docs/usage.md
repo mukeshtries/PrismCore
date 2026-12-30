@@ -73,7 +73,7 @@ Tool use is normal and recorded with each reply. At the end of each segment the 
 
 The `trace` stream holds what the event log does not:
 
-- **Code versions.** While a worker call runs, its workspace is read about ten times a second. Each changed text file is stored in full, and the final state always is. `.tmp`, `__pycache__`, binaries and links are skipped. A version that is replaced within about a tenth of a second can be missed. A scratch file above 8 MiB is recorded with its size and without its content. The candidate has no limit.
+- **Code versions.** While a worker call runs, its workspace is read about ten times a second. Each changed text file is stored in full, and the final state always is. `.tmp`, `__pycache__`, binaries and links are skipped. A version that is replaced within about a tenth of a second can be missed, or a longer-lived one when the machine is slow or the workspace is large. A file found empty is stored only if it is still empty at the next look, because rewriting a file empties it first. A scratch file above 8 MiB is recorded with its size and without its content. The candidate has no limit.
 - **Ideas.** The worker is asked to write `ideas.md` before its first edit. It is stored like any other version. Nothing checks that the worker did it.
 - **Scoring.** The start and end time of each evaluation. A cached result is not scored again and has no times.
 
@@ -85,14 +85,15 @@ When a run ends or pauses, it writes these files to `<run>/prismtrace/`. After a
 |---|---|
 | `directions` | One per attempt with the track's best so far. `tracks` has totals and the direction. `similarity` compares the bests of every two tracks at each milestone |
 | `worker_rounds` | One per attempt: parent, reference, score change, lines changed, whether the artifact is the parent's or an earlier candidate's |
-| `worker_behaviour` | One per try: commands, tool events, versions, ideas, final state, and whether it timed out or was interrupted |
+| `worker_behaviour` | One per try: commands, tool events, input and thinking tokens, versions, the digest and text of `ideas.md`, final state, and whether it timed out or was interrupted |
 | `parent_selection` | One per worker call: the parent, how often the track has used it, and rounds in a row without a gain. `parents` has totals |
-| `exchanges` | One per offered slot: own best, offer, action, and the score of the round that followed. `unserved` lists offers no receiver saw |
+| `exchanges` | One per offered slot: own best, offer, action, the receiver's reason and note, and the score of the round that followed. `unserved` lists offers no receiver saw |
 | `evaluator` | One per evaluation with its instance scores and times. `instances` has the range of each training instance. `noise` is the spread of the final repeats, null with fewer than two |
 | `budget` | One per charged try, with totals by role and track and the tokens spent since the last improvement |
 
 - `tokens` is the run's total at that moment. A fork starts again at zero. In `budget`, `segment` counts forks from 1 and the totals cover the last segment.
 - A value that was not recorded is null. A try that was killed has null commands, because its transcript was lost.
+- `input_tokens` includes cached input and `thinking_tokens` is part of the output. Both are what the provider reported, summed over the turns of the try, and null unless every turn reported them. A retried call has one record per try.
 - `score_change` is the new score minus the parent's, so an improvement is negative when the metric is `min`.
 - Lines are compared as a set with counts. A moved line is not a change, and a one-line artifact shares either all of its lines or none. `lines_in_common` runs from 0 to 1.
 - `events` is the length of the event log the file was built from.

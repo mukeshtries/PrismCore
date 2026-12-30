@@ -87,6 +87,8 @@ class Watch:
         # Size and time of each file recorded without its content.
         self.large = {}
         self.marks = {}
+        # Files that the last look found empty.
+        self.empty = {}
         self.stopping = threading.Event()
         self.thread = threading.Thread(target=self.run, name="prismtrace", daemon=True)
 
@@ -153,6 +155,10 @@ class Watch:
                 continue
             if not final and (not stable or self.arriving(path, data)):
                 # Still being written. The next look reads it again.
+                continue
+            if not final and not data and self.empty.get(path) != seen:
+                # Rewriting a file empties it first. It counts as empty only if it stays so.
+                self.empty[path] = seen
                 continue
             text = decoded(data)
             if text is None:

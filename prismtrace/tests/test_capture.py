@@ -146,15 +146,41 @@ class Versions(Case):
         self.assertEqual(self.versions()[-1], ("saved", "c" * 100))
         self.assertEqual(self.rows("final")[0]["files"], {"log.txt": None})
 
+    def test_a_file_emptied_to_be_rewritten_is_not_a_version(self):
+        labels = {"call": "1-1", "try": 1, "track": "1", "round": 1}
+        watch = capture.Watch(self.tracer, self.work, GIVEN, "code.py", "ideas.md", labels)
+        self.fill()
+        watch.update()
+        code = self.work / "code.py"
+        code.write_text("")
+        watch.update()
+        code.write_text("new\n")
+        watch.update()
+        self.assertEqual(self.versions(), [("saved", "new\n")])
+        # A file that stays empty is a version, and so is one that ends empty.
+        code.write_text("")
+        watch.update()
+        watch.update()
+        self.assertEqual(self.versions()[1:], [("saved", "")])
+        code.write_text("again\n")
+        watch.update()
+        code.write_text("")
+        watch.finish()
+        self.assertEqual(self.versions()[2:], [("saved", "again\n"), ("saved", "")])
+
     def test_parallel_calls_do_not_mix(self):
+        def saved(n):
+            return [self.text(r["content"]) for r in self.rows("version") if r["call"] == f"1-{n}"]
+
         def worker(n):
             work = self.run_path / f"work-{n}"
             work.mkdir()
             labels = {"call": f"1-{n}", "try": 1, "track": str(n), "round": 1}
             with self.tracer.watch(work, {"code.py": "start"}, "code.py", "ideas.md", labels):
                 for step in range(4):
-                    (work / "code.py").write_text(f"{n}:{step}")
-                    time.sleep(3 * capture.INTERVAL)
+                    text = f"{n}:{step}"
+                    (work / "code.py").write_text(text)
+                    eventually(lambda: saved(n)[-1:] == [text])
 
         threads = [threading.Thread(target=worker, args=[n]) for n in range(9)]
         for thread in threads:
@@ -162,8 +188,7 @@ class Versions(Case):
         for thread in threads:
             thread.join()
         for n in range(9):
-            mine = [self.text(r["content"]) for r in self.rows("version") if r["call"] == f"1-{n}"]
-            self.assertEqual(mine, [f"{n}:{step}" for step in range(4)])
+            self.assertEqual(saved(n), [f"{n}:{step}" for step in range(4)])
 
 
 class Tries(Case):

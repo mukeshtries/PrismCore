@@ -14,7 +14,7 @@ from pathlib import Path
 
 from .serialization import digest, encode
 from .storage import Store
-from .trace import read
+from .trace import content, read
 
 FOLDER = "prismtrace"
 APPLIED = ("applied", "combine", "redundant")
@@ -36,11 +36,22 @@ def spread(scores):
     return dict(repeats=len(known), spread=max(known) - min(known)) if len(known) > 1 else None
 
 
+def reported(turns, name):
+    """A usage count summed over the turns of a try, or None unless every turn reported it."""
+    counts = []
+    for turn in turns:
+        turn = turn if isinstance(turn, dict) else {}
+        # Every turn reads a prompt, so one that counts no input reported no usage at all.
+        value = turn.get(name) if turn.get("input") else None
+        counts.append(value if type(value) is int and value >= 0 else None)
+    return sum(counts) if counts and None not in counts else None
+
+
 class Log:
     """The records of one run, in log order."""
 
     def __init__(self, run):
-        self.store = Store(run)
+        self.run, self.store = run, Store(run)
         self.text = lru_cache(maxsize=64)(self.text)
         rows = self.store.read()
         if not rows or rows[0][0] != "manifest":
@@ -274,6 +285,8 @@ class Log:
                 for event in events
                 if event.get("type") == "command_execution"
             ]
+        turns = reply["turns"] if reply else []
+        ideas = final and final["ideas"]
         kinds = Counter(row["kind"] for row in rows)
         self.behaviour.append(
             dict(
@@ -283,6 +296,8 @@ class Log:
                 tokens=self.tokens if reply else None,
                 began=call["began"],
                 seconds=reply and reply["duration"],
+                input_tokens=reported(turns, "input"),
+                thinking_tokens=reported(turns, "reasoning_subset"),
                 completed=None if reply is None else not fault,
                 fault=fault or None,
                 timed_out=None if reply is None else fault == "timeout",
@@ -299,12 +314,20 @@ class Log:
                 ]
                 if traced
                 else None,
-                ideas=final and final["ideas"],
+                ideas=ideas,
+                ideas_text=self.recorded(ideas),
                 final_candidate=final and final["candidate"],
                 final_files=final and final["files"],
             )
             | {"try": call["number"]}
         )
+
+    def recorded(self, key):
+        """The text of a trace content, or None when there is none or it cannot be read."""
+        try:
+            return content(self.run, key) if key else None
+        except (OSError, ValueError):
+            return None
 
     def receive(self, call, status, reply):
         track, time = call["actor"], call["milestone"]
@@ -318,9 +341,10 @@ class Log:
 
         batch = self.offers[track, time]
         slots = sorted(batch, key=order)
-        actions = {}
+        decisions = {}
         if status in APPLIED:
-            actions = {row["slot"]: row["action"] for row in reply["body"]["decisions"]}
+            decisions = {row["slot"]: row for row in reply["body"]["decisions"]}
+        actions = {slot: row["action"] for slot, row in decisions.items()}
         own = self.holds[track]
         for slot in slots:
             if actions.get(slot) == "adopt" and better(
@@ -339,6 +363,8 @@ class Log:
                     slot=slot,
                     status=status,
                     action=actions.get(slot),
+                    reason=decisions.get(slot, {}).get("reason"),
+                    note=decisions.get(slot, {}).get("note"),
                     own=own,
                     own_score=self.score(own),
                     offer=offer,

@@ -82,7 +82,11 @@ def small(req, work, cancel):
             time.sleep(0.4)
         return Reply(error="dropped", fault="transient", refused=True, duration=0.01)
     if turn == ("1", 2):
-        return reply(dict(summary="no edit", change=""))
+        turns = [
+            dict(input=40, output=20, reasoning_subset=15),
+            dict(input=30, output=10, reasoning_subset=5),
+        ]
+        return Reply(dict(summary="no edit", change=""), turns)
     if turn == ("1", 3):
         return Reply(error="invalid request", fault="request", refused=True, duration=0.01)
     return edit(req, work, "85\na\nb\nc\n" if req.round == 2 else "70\na\nb\n")
@@ -165,6 +169,19 @@ class Stages(Case):
                 ("1-10", 1, None, True, 0, 640),
             ],
         )
+        self.assertEqual(
+            self.rows("worker_behaviour", "call", "try", "input_tokens", "thinking_tokens"),
+            [
+                # Only 1-7 reports thinking. The two failed tries report no usage at all.
+                ("1-2", 1, 50, None),
+                ("1-3", 1, None, None),
+                ("1-3", 2, 50, None),
+                ("1-7", 1, 70, 20),
+                ("1-8", 1, 50, None),
+                ("1-9", 1, None, None),
+                ("1-10", 1, 50, None),
+            ],
+        )
         first = self.files["worker_behaviour"]["records"][0]
         self.assertEqual(first["commands"], [dict(command="python check.py", exit_code=1)])
         self.assertEqual(first["tool_events"], dict(command_execution=1, file_change=1))
@@ -194,6 +211,10 @@ class Stages(Case):
                 ("1", "1-5", 320, "adopt", 90, 80, "2:1", "1:2", 80, None, None),
                 ("2", "1-6", 340, "combine", 80, 90, "2:1", "2:2", 85, 5, -5),
             ],
+        )
+        self.assertEqual(
+            self.rows("exchanges", "slot", "reason", "note"),
+            [("2", "fit", None), ("1", "fit", "use the other approach")],
         )
         self.assertEqual(self.files["exchanges"]["unserved"], [])
 
@@ -233,6 +254,12 @@ class Stages(Case):
         self.assertEqual(
             [trace.content(self.path, row["ideas"]) for row in tries], ["picked: lower the number\n"] * 2
         )
+        self.assertEqual([row["ideas_text"] for row in tries], ["picked: lower the number\n"] * 2)
+        # Damaged content costs only the text. The digest and every other value stay.
+        (self.path / trace.CONTENT / tries[0]["ideas"]).write_text("damaged")
+        stages.write(self.path)
+        again = [row for row in load(self.path)["worker_behaviour"]["records"] if row["call"] == "1-3"]
+        self.assertEqual(again, [dict(row, ideas_text=None) for row in tries])
 
     def test_the_command_rebuilds_the_same_files(self):
         self.start()
