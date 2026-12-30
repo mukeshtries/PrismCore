@@ -166,6 +166,24 @@ class Views(unittest.TestCase):
                 batch = {"1.2": candidate("1.2", 40), "2.1": candidate("2.1", offered)}
                 self.assertEqual(self.combined(actions, batch), expected)
 
+    def test_every_worker_prompt_has_the_stop_rule(self):
+        worker = Worker(Context(routes()))
+        combining = Track("1.1", way("1.1"), candidate("1.1", 50))
+        decide(combining, {"1.2": candidate("1.2", 40)}, decisions({"1.2": "combine"}, "Move X."), "min")
+        for name, track, expected in (
+            ("ordinary", Track("1.1", way("1.1"), candidate("1.1", 50)), "- Representation: "),
+            ("combination", combining, "# Combination"),
+            ("no direction", Track("1", None, candidate("1", 50)), "None. The task statement is your only"),
+        ):
+            with self.subTest(name):
+                prompt = worker.assignment(track)[0].prompt
+                self.assertIn(expected, prompt)
+                self.assertEqual("# Combination" in prompt, name == "combination")
+                self.assertNotRegex(prompt, r"\{\w*\}")
+                self.assertIn("Make one improvement to the candidate in `route.txt`", prompt)
+                self.assertIn("Once the candidate is valid, stop, whether its score went up or down.", prompt)
+                self.assertIn("Do not start a second idea.", prompt)
+
     def test_records_hold_only_listed_fields(self):
         @dataclass(frozen=True)
         class Wider(Candidate):

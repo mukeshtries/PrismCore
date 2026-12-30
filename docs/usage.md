@@ -74,7 +74,7 @@ Tool use is normal and recorded with each reply. At the end of each segment the 
 The `trace` stream holds what the event log does not:
 
 - **Code versions.** While a worker call runs, its workspace is read about ten times a second. Each changed text file is stored in full, and the final state always is. `.tmp`, `__pycache__`, binaries and links are skipped. A version that is replaced within about a tenth of a second can be missed, or a longer-lived one when the machine is slow or the workspace is large. A file found empty is stored only if it is still empty at the next look, because rewriting a file empties it first. A scratch file above 8 MiB is recorded with its size and without its content. The candidate has no limit.
-- **Ideas.** The worker is asked to write `ideas.md` before its first edit. It is stored like any other version. Nothing checks that the worker did it.
+- **Ideas.** The worker is asked to write `ideas.md` before its first edit: the one idea it picked, why, the change in score it expects, and the other ideas it considered. It is stored like any other version. Nothing checks that the worker did it.
 - **Scoring.** The start and end time of each evaluation. A cached result is not scored again and has no times.
 
 Each try of a call has its own number, starting at 1. A `content` digest names a file in `trace_blobs/`, which holds the text as a JSON string.
