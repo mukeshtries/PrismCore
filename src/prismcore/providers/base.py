@@ -37,7 +37,7 @@ class Reply:
 # The assignment waits for a retry or a resume.
 HELD = ("transient", "limit", "auth", "interrupted")
 # The assignment is over. Trying the same request again would not help, or the run ended this call.
-ENDED = ("request", "timeout", "stopped", "output")
+ENDED = ("request", "timeout", "output")
 
 
 def fault_of(reply):

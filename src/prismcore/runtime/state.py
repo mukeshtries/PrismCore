@@ -78,7 +78,7 @@ class State:
         self.roles = {r: tally() for r in ROLES}
         self.actors = {}
         self.instance_evaluations = self.cache_hits = self.offer_slots = 0
-        self.adoptions = self.refused = self.overruns = 0
+        self.adoptions = 0
         self.eval_ids = set()
         self.unique = set()
         self.segment += 1
@@ -172,7 +172,6 @@ class State:
             reference=ref and ref.id,
             began=began,
             milestone=time,
-            allowance=self.cfg.assignment_tokens,
             reservation=self.cfg.reserve,
             evaluations=1 if role == "worker" else 0,
         )
@@ -315,18 +314,16 @@ class State:
             if reason is None:
                 eid = f"proposal-{call}"
                 notes = text(body.get("summary")), text(body.get("change"))
-                self.pending[eid] = (artifact, request, parent, ref, notes, charge["tokens"])
+                self.pending[eid] = (artifact, request, parent, ref, notes)
                 effect.update(evaluation=eid, artifact=self.blob(artifact))
             else:
                 # The reason becomes the attempt's summary, so the next round's worker reads it.
                 status = "provider_error" if failed else "protocol_error"
                 effect.update(status=status, reason=reason)
-                effect["stop"] = self.record(
-                    request, parent, ref, None, None, status, reason, "", [], None, charge["tokens"]
-                )
+                effect["stop"] = self.record(request, parent, ref, None, None, status, reason, "", [], None)
         return effect
 
-    def record(self, req, parent, ref, code, score, status, summary, change, feedback, eid, tokens):
+    def record(self, req, parent, ref, code, score, status, summary, change, feedback, eid):
         t = self.tracks[req.actor]
         t.busy = False
         cid = f"{req.actor}:{req.round}"
@@ -368,10 +365,8 @@ class State:
         )
         row["global"] = global_gain
         self.trace.append(row)
-        over = self.cfg.assignment_tokens is not None and tokens > self.cfg.assignment_tokens
-        self.overruns += int(over)
         return dict(
-            reason="allowance" if over else status,
+            reason=status,
             export=t.best.id if t.best.score is not None else None,
             attempt=row,
             triggered=self.cross(),
@@ -393,7 +388,7 @@ class State:
                 raise ValueError("invalid final repeat")
             artifact = self.best.artifact
         else:
-            artifact, req, parent, ref, notes, tokens = self.pending.pop(eid)
+            artifact, req, parent, ref, notes = self.pending.pop(eid)
         final = eid.startswith("final-")
         split = "heldout" if final and self.task.heldout else "training"
         instances = self.task.instances(split)
@@ -464,23 +459,8 @@ class State:
                 *notes,
                 feedback,
                 eid,
-                tokens,
             )
         return effect
-
-    def operation(self, actor, op, target, message, wake):
-        owns = any(k == wake and r.actor == actor for k, (r, *_) in self.active.items())
-        allowed = owns and actor == target and op in ("wait", "message", "stop") and not self.budget.stop
-        if not allowed:
-            self.refused += 1
-        return dict(
-            allowed=allowed,
-            wake=wake,
-            actor=actor,
-            track=target,
-            operation=op,
-            message=self.blob(message) if allowed and op == "message" else None,
-        )
 
     def ending(self, paused):
         """Why the segment ends. This is the only place that decides it.
@@ -637,8 +617,6 @@ class State:
             tokens_per_unique_proposal=self.budget.tokens / len(self.unique) if self.unique else None,
             offer_slots=self.offer_slots,
             adoptions=self.adoptions,
-            refused_operations=self.refused,
-            assignment_overruns=self.overruns,
             failed_attempts=sum(x["score"] is None for x in self.trace),
             tool_events=self.tools,
             access_audit=self.access,

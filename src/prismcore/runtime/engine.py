@@ -69,7 +69,7 @@ def transition(state, op, args, results=None):
         return state.settle(args["eid"], entry)
     if op == "reply":
         args = dict(args, response=state.store.get(args["response"]))
-    if op in ("start", "retry", "reply", "operation", "boundary", "reconfigure"):
+    if op in ("start", "retry", "reply", "boundary", "reconfigure"):
         return getattr(state, op)(**args)
     raise ValueError(f"unrecognized event {op}")
 
@@ -227,14 +227,6 @@ class Run:
             if self.pause_when and self.pause_when(self.state):
                 self.paused = True
             return effect
-
-    def operation(self, actor, op, target, message=""):
-        with self.mutex:
-            wake = next((k for k, (r, *_) in self.state.active.items() if r.actor == actor), None)
-            result = self.event("operation", actor=actor, op=op, target=target, message=message, wake=wake)
-            if result["allowed"] and op == "stop":
-                self.end(wake, "stopped")
-            return result["allowed"]
 
     def open(self):
         if self.cfg.live == self.provider.simulated:

@@ -24,7 +24,7 @@ The task defines its evaluator: the entry command of a trusted driver, the evalu
 
 ## Assignment and event protocol
 
-An assignment names an idle owned track, initial or evaluated parent, optional references, instruction and an optional token allowance. Its settings come from recorded configuration. Runtime operations include start, stop, wait and record message. Enforce ownership. Log allowed and refused operations with the triggering wake. Deliver changes at assignment boundaries. Record evaluation events and an assignment stop with reason and best export.
+An assignment names an idle owned track, initial or evaluated parent, optional references and instruction. Its settings come from recorded configuration. Deliver changes at assignment boundaries. Record evaluation events and an assignment stop with reason and best export.
 
 Every model call is a request with a role, actor, round, prompt, files keyed by relative path, the artifact path to collect and whether it is an agent call. The state machine builds requests deterministically from the log. A provider writes the files into the call's directory in the run, runs the call and collects the artifact. It never holds a run or evaluator handle.
 
@@ -40,7 +40,6 @@ An assignment may take several tries. The workspace belongs to the assignment: i
 | interrupted | The run stopped the call because it paused, or the run crashed | Held until resume |
 | request | Specific to this request: context length, an invalid request, a refusal or an incomplete response | Ends the assignment |
 | timeout | The call reached `call_timeout` | Ends the assignment |
-| stopped | A stop operation on the track's own assignment | Ends the assignment |
 | output | The turn finished, but its final message is missing or unusable | Ends the assignment |
 
 A held assignment does not advance the round, enter the track's history, or consume a pending combination or migration batch.
@@ -63,7 +62,7 @@ Use one append-only ordered log per run. Store artifacts, prompts, workspace fil
 - The reservation and the maximum response are required settings. A live run states both. A scripted run takes the scripted provider's values.
 - Serialize admission and accounting across concurrent calls. Track in-flight reservations separately and reconcile on completion. Move migration clocks by charged usage, including estimates, never reservations. A soft limit blocks new assignments and wakes, allowing in-flight work to finish. A hard limit interrupts active agents when reached. An interrupted worker's artifact file is still its export. Record any overrun due to usage reporting latency.
 - An agent call is limited only by the remaining wall time unless `call_timeout` is set. That limit applies to each try and ends only that call. Other tracks continue.
-- The evaluation limit is optional and off by default. When set, count evaluations per instance. The evaluation server atomically rejects new uncached work when its limit is spent. Let admitted evaluations settle. An assignment token allowance is optional and off by default. When set, check it after each proposal's evaluation response.
+- The evaluation limit is optional and off by default. When set, count evaluations per instance. The evaluation server atomically rejects new uncached work when its limit is spent. Let admitted evaluations settle.
 - Record the real elapsed time of every call, including one that is interrupted, so an interrupted call is never charged zero tokens.
 
 ## Isolation

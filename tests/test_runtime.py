@@ -236,36 +236,6 @@ class Runtime(unittest.TestCase):
             self.assertEqual(statuses["1.2:1"], "ok")
             self.assertEqual(statuses["2.1:1"], "provider_error" if hard else "ok")
 
-    def test_ownership_and_refused_operations(self):
-        def script(req, work, cancel):
-            run.operation(req.actor, "wait", req.actor)
-            run.operation(req.actor, "message", req.actor, "private")
-            run.operation(req.actor, "stop", "foreign")
-            return edit(req, work, "[1,2,3]")
-
-        run = Run(self.root / "case", Config.profile("solo", rounds=1), demo(), Scripted(script=script))
-        report = run.execute()
-        self.assertEqual(report["refused_operations"], 1)
-        self.assertEqual(audit(run.store.path), report)
-
-    def test_assignment_allowance_after_evaluation(self):
-        report = self.run_case(Config.profile("solo", rounds=2, assignment_tokens=10))
-        self.assertEqual(report["calls"]["worker"], 2)
-        self.assertEqual(report["assignment_overruns"], 2)
-        self.assertGreater(report["instance_evaluations"], 3)
-        # The allowance is off unless it is set.
-        unset = Run(self.root / "unset", Config.profile("solo", rounds=2), demo()).execute()
-        self.assertEqual(unset["assignment_overruns"], 0)
-        self.assertEqual({row["reason"] for row in self.stops(self.root / "unset")}, {"ok"})
-
-    @staticmethod
-    def stops(path):
-        return [
-            row["effect"]["stop"]
-            for op, row in Store(path).read()
-            if op == "settle" and "stop" in row["effect"]
-        ]
-
     def test_import_and_combination(self):
         seen = []
 
@@ -300,25 +270,6 @@ class Runtime(unittest.TestCase):
         self.assertEqual(report["failed_attempts"], 3)
         self.assertEqual(report["cache_hits"], 3)
         self.assertFalse((self.root / "case" / "winner.txt").exists())
-
-    def test_assignment_stop_is_local(self):
-        barrier = threading.Barrier(4)
-
-        def script(req, work, cancel):
-            if req.role != "worker":
-                return None
-            if req.actor == "1.1":
-                run.operation(req.actor, "stop", req.actor)
-            barrier.wait(2)
-            if cancel.is_set():
-                return Reply(error="stopped", refused=True)
-            return edit(req, work, "[1,2,3]")
-
-        run = Run(self.root / "case", offline(k=2, depth=2, rounds=1), demo(), Scripted(script=script))
-        report = run.execute()
-        self.assertEqual(report["failed_attempts"], 1)
-        self.assertEqual(report["calls"]["worker"], 4)
-        self.assertEqual(report, audit(run.store.path))
 
     def test_completion_order_race(self):
         for first in ("1.1", "2.2"):

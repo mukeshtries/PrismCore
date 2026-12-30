@@ -176,7 +176,6 @@ class Protocol(unittest.TestCase):
         self.assertEqual(
             (reference.effort, reference.wall, reference.record()["rounds"]), ("high", 86400, None)
         )
-        self.assertIsNone(reference.assignment_tokens)
         self.assertIsNone(reference.call_timeout)
         self.assertFalse(reference.ordered)
         # Only the offline demo carries a budget and a round count.

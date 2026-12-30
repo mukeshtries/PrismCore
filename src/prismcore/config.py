@@ -37,7 +37,6 @@ class Config:
     reserve: int | None = None
     max_response: int | None = None
     min_samples: int = 3
-    assignment_tokens: int | None = None
     call_timeout: float | None = None
     grace: float = 0
     backoff: float | None = None
@@ -58,9 +57,8 @@ class Config:
         for name in ("k", "evaluation_parallel", "min_samples"):
             if not positive(getattr(self, name)):
                 raise ValueError(f"{name} must be a positive integer")
-        for name in ("parallel", "assignment_tokens"):
-            if getattr(self, name) is not None and not positive(getattr(self, name)):
-                raise ValueError(f"{name} must be a positive integer or unset")
+        if self.parallel is not None and not positive(self.parallel):
+            raise ValueError("parallel must be a positive integer or unset")
         for name in ("reserve", "max_response"):
             if not positive(getattr(self, name)):
                 raise ValueError(f"{name} must be set to a positive integer")
