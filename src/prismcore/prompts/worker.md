@@ -7,6 +7,8 @@ Your workspace:
 - `context/feedback.json`: the evaluator's feedback on the starting candidate.
 - `context/attempts.jsonl`: every earlier attempt of this track, one per line. Do not repeat a change that failed.
 {workspace}
+If `ideas.md` is already in this directory, this round was cut off earlier and you are continuing it. `{artifact}` may already hold your unfinished change, so it may not match the feedback. Finish that change. Do not start over or pick another idea.
+
 Your round:
 1. Pick one idea. In a combination round, the idea is to integrate the reference as the note says.
 2. Before your first edit, write `ideas.md` in this directory: the idea you picked, why you picked it, the change in score you expect from it, and the other ideas you considered. This file is a record of your work. It is not scored.

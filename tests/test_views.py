@@ -166,7 +166,7 @@ class Views(unittest.TestCase):
                 batch = {"1.2": candidate("1.2", 40), "2.1": candidate("2.1", offered)}
                 self.assertEqual(self.combined(actions, batch), expected)
 
-    def test_every_worker_prompt_has_the_stop_rule(self):
+    def test_every_worker_prompt_has_the_round_rules(self):
         worker = Worker(Context(routes()))
         combining = Track("1.1", way("1.1"), candidate("1.1", 50))
         decide(combining, {"1.2": candidate("1.2", 40)}, decisions({"1.2": "combine"}, "Move X."), "min")
@@ -183,6 +183,20 @@ class Views(unittest.TestCase):
                 self.assertIn("Make one improvement to the candidate in `route.txt`", prompt)
                 self.assertIn("Once the candidate is valid, stop, whether its score went up or down.", prompt)
                 self.assertIn("Do not start a second idea.", prompt)
+                self.assertIn("If `ideas.md` is already in this directory, this round was cut off", prompt)
+                self.assertIn("`route.txt` may already hold your unfinished change", prompt)
+
+    def test_the_receiver_prompt_limits_testing(self):
+        track = Track("1.1", way("1.1"), candidate("1.1", 50))
+        batch = {"1.2": candidate("1.2", 40), "2.1": candidate("2.1", 60)}
+        prompt = Context(routes()).receiver(track, batch, "min").prompt
+        self.assertIn("Slots: 1.2, 2.1\n", prompt)
+        self.assertNotRegex(prompt, r"\{\w*\}")
+        self.assertIn("Read the records first.", prompt)
+        self.assertIn("do not run the task's checks or measure anything again", prompt)
+        self.assertIn("Do not edit or combine code yourself", prompt)
+        self.assertIn("Once you have one decision per slot, stop.", prompt)
+        self.assertNotIn("You may run commands", prompt)
 
     def test_records_hold_only_listed_fields(self):
         @dataclass(frozen=True)
