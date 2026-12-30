@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import socket
@@ -306,6 +307,35 @@ class Adapter(unittest.TestCase):
         threading.Timer(0.3, self.cancel.set).start()
         self.assertEqual(provider.call(self.request, self.cancel).error, "interrupted")
         self.assertTrue(provider.call(self.request, self.cancel).refused)
+
+    def test_long_prompt_reaches_a_slow_reader(self):
+        # Far more than a pipe holds, read long after the first poll of the call.
+        prompt = "0123456789abcdef" * 65536
+        request = replace(self.request, prompt=prompt)
+        code = (
+            "import hashlib, time\n"
+            "time.sleep(1)\n"
+            "data = sys.stdin.buffer.read()\n"
+            "body = json.dumps(dict(size=len(data), digest=hashlib.sha256(data).hexdigest()))\n"
+            "show(type='thread.started')\n"
+            "show(type='turn.started')\n"
+            "show(type='item.completed', item=dict(type='agent_message', text=body))\n"
+            "show(type='turn.completed')\n"
+        )
+        # Without this, a prompt that never arrives in full would hang the test.
+        guard = threading.Timer(20, self.cancel.set)
+        guard.start()
+        self.addCleanup(guard.cancel)
+        response = self.provider(code).call(request, self.cancel)
+        self.assertEqual(response.error, "", response.diagnostic)
+        digest = hashlib.sha256(prompt.encode()).hexdigest()
+        self.assertEqual(response.body, dict(size=1 << 20, digest=digest))
+        # Cancelling still stops a call whose prompt was never read.
+        cancel = threading.Event()
+        threading.Timer(0.5, cancel.set).start()
+        stopped = self.provider("import time\ntime.sleep(30)").call(request, cancel)
+        self.assertEqual(stopped.error, "interrupted")
+        self.assertLess(stopped.duration, 20)
 
     @unittest.skipUnless(process_table(), "this process cannot read the process table (it may be sandboxed)")
     def test_cancel_stops_commands_in_their_own_process_groups(self):

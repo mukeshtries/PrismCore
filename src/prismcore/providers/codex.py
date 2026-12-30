@@ -802,23 +802,26 @@ class Codex:
 
     @staticmethod
     def execute(args, env, work, prompt, cancel):
-        with subprocess.Popen(
-            args,
-            cwd=work,
-            env=env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
-        ) as proc:
-            payload = prompt.encode()
+        # A file, not a pipe: after a timeout, communicate() may never send the rest of its input.
+        with tempfile.TemporaryFile() as stdin:
+            stdin.write(prompt.encode())
+            stdin.seek(0)
+            proc = subprocess.Popen(
+                args,
+                cwd=work,
+                env=env,
+                stdin=stdin,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+        with proc:
             interrupted = False
             while True:
                 try:
-                    stdout, stderr = proc.communicate(payload, timeout=0.1)
+                    stdout, stderr = proc.communicate(timeout=0.1)
                     break
                 except subprocess.TimeoutExpired:
-                    payload = None
                     # The run decides when a call ends. The adapter has no time limit of its own.
                     if cancel.is_set():
                         interrupted = True
