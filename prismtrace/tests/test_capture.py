@@ -40,7 +40,7 @@ class Case(unittest.TestCase):
 
     def watch(self, call="1-1", number=1, tracer=None):
         labels = {"call": call, "try": number, "track": "1", "round": 1}
-        return (tracer or self.tracer).watch(self.work, dict(GIVEN), "code.py", "ideas.md", labels)
+        return (tracer or self.tracer).watch(self.work, dict(GIVEN), "code.py", labels)
 
     def rows(self, op):
         return [row for name, row in trace.read(self.run_path) if name == op]
@@ -61,7 +61,7 @@ class Versions(Case):
     def test_every_version_and_the_final_state(self):
         with self.watch():
             self.fill()
-            self.write("ideas.md", "idea A\n")
+            self.write("notes.md", "idea A\n")
             self.write("code.py", "first\n")
             self.write("code.py", "second\n")
             (self.work / "notes").mkdir()
@@ -73,11 +73,10 @@ class Versions(Case):
             self.versions(), [("saved", t) for t in ("first\n", "second\n", "first\n", "last\n")]
         )
         kinds = {row["path"]: row["kind"] for row in self.rows("version")}
-        self.assertEqual(kinds, {"ideas.md": "ideas", "code.py": "candidate", "notes/try.txt": "scratch"})
+        self.assertEqual(kinds, {"notes.md": "scratch", "code.py": "candidate", "notes/try.txt": "scratch"})
         (final,) = self.rows("final")
         self.assertEqual(self.text(final["candidate"]), "last\n")
-        self.assertEqual(self.text(final["ideas"]), "idea A\n")
-        self.assertEqual(set(final["files"]), {"ideas.md", "notes/try.txt"})
+        self.assertEqual(set(final["files"]), {"notes.md", "notes/try.txt"})
         for row in self.rows("version") + [final]:
             self.assertEqual(
                 (row["call"], row["try"], row["track"], row["round"], row["tokens"]), ("1-1", 1, "1", 1, 42)
@@ -148,7 +147,7 @@ class Versions(Case):
 
     def test_a_file_emptied_to_be_rewritten_is_not_a_version(self):
         labels = {"call": "1-1", "try": 1, "track": "1", "round": 1}
-        watch = capture.Watch(self.tracer, self.work, GIVEN, "code.py", "ideas.md", labels)
+        watch = capture.Watch(self.tracer, self.work, GIVEN, "code.py", labels)
         self.fill()
         watch.update()
         code = self.work / "code.py"
@@ -176,7 +175,7 @@ class Versions(Case):
             work = self.run_path / f"work-{n}"
             work.mkdir()
             labels = {"call": f"1-{n}", "try": 1, "track": str(n), "round": 1}
-            with self.tracer.watch(work, {"code.py": "start"}, "code.py", "ideas.md", labels):
+            with self.tracer.watch(work, {"code.py": "start"}, "code.py", labels):
                 for step in range(4):
                     text = f"{n}:{step}"
                     (work / "code.py").write_text(text)
@@ -195,15 +194,15 @@ class Tries(Case):
     def test_a_retry_records_only_what_is_new(self):
         with self.watch():
             self.fill()
-            self.write("ideas.md", "idea\n")
+            self.write("notes.md", "idea\n")
             self.write("code.py", "one\n")
         with self.watch(number=2):
             self.write("code.py", "two\n")
         rows = [(row["try"], row["path"], self.text(row["content"])) for row in self.rows("version")]
-        self.assertEqual(rows, [(1, "ideas.md", "idea\n"), (1, "code.py", "one\n"), (2, "code.py", "two\n")])
+        self.assertEqual(rows, [(1, "notes.md", "idea\n"), (1, "code.py", "one\n"), (2, "code.py", "two\n")])
         self.assertEqual([row["try"] for row in self.rows("final")], [1, 2])
-        # The second try kept the ideas of the first.
-        self.assertEqual(self.text(self.rows("final")[1]["ideas"]), "idea\n")
+        # The second try kept the notes of the first.
+        self.assertEqual(self.text(self.rows("final")[1]["files"]["notes.md"]), "idea\n")
 
     def test_a_killed_try_is_completed_by_the_next(self):
         with self.watch():

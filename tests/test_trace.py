@@ -11,7 +11,6 @@ import tempfile
 import threading
 import time
 import unittest
-from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -74,17 +73,17 @@ def small(req, work, cancel):
         ]
         return answer
     if turn == ("2", 1):
-        if (work / "ideas.md").exists():
+        if (work / "notes.md").exists():
             return edit(req, work, "80\na\nb\n")
-        (work / "ideas.md").write_text("picked: lower the number\n")
+        (work / "notes.md").write_text("lower the number\n")
         for text in ("99\na\nb\n", "98\na\nb\n"):
             (work / req.artifact).write_text(text)
             time.sleep(0.4)
         return Reply(error="dropped", fault="transient", refused=True, duration=0.01)
     if turn == ("1", 2):
         turns = [
-            dict(input=40, output=20, reasoning_subset=15),
-            dict(input=30, output=10, reasoning_subset=5),
+            dict(input=40, output=20, reasoning_subset=15, model_call=True),
+            dict(input=30, output=10, reasoning_subset=5, model_call=True),
         ]
         return Reply(dict(summary="no edit", change=""), turns)
     if turn == ("1", 3):
@@ -213,8 +212,8 @@ class Stages(Case):
             ],
         )
         self.assertEqual(
-            self.rows("exchanges", "slot", "reason", "note"),
-            [("2", "fit", None), ("1", "fit", "use the other approach")],
+            self.rows("exchanges", "slot", "reason", "note", "offered_before"),
+            [("2", "fit", None, False), ("1", "fit", "use the other approach", False)],
         )
         self.assertEqual(self.files["exchanges"]["unserved"], [])
 
@@ -241,25 +240,28 @@ class Stages(Case):
         self.assertEqual([row["id"] for row in spent["improvements"]], ["1:1", "2:1", "2:3"])
         self.assertEqual((spent["total"]["tokens"], spent["tokens_since_last_improvement"]), (640, 0))
         self.assertIsNone(spent["total"]["cost"])
+        # Only 1-7 tells its model calls apart. Every other try reported a total or nothing.
+        self.assertEqual(
+            {row["call"]: row["model_calls"] for row in spent["records"] if row["model_calls"]},
+            {
+                "1-7": [
+                    dict(input=40, cached_input=None, output=20, thinking=15),
+                    dict(input=30, cached_input=None, output=10, thinking=5),
+                ]
+            },
+        )
 
-    def test_versions_and_ideas(self):
+    def test_versions(self):
         self.start()
         found = [row for row in versions(self.path) if row[0] == "1-3"]
         # 99 was replaced before the round ended, and 98 by the retry.
         self.assertEqual(
             found, [("1-3", 1, "99\na\nb\n"), ("1-3", 1, "98\na\nb\n"), ("1-3", 2, "80\na\nb\n")]
         )
-        self.assertEqual(versions(self.path, "ideas"), [("1-3", 1, "picked: lower the number\n")])
+        self.assertEqual(versions(self.path, "scratch"), [("1-3", 1, "lower the number\n")])
         tries = [row for row in self.files["worker_behaviour"]["records"] if row["call"] == "1-3"]
-        self.assertEqual(
-            [trace.content(self.path, row["ideas"]) for row in tries], ["picked: lower the number\n"] * 2
-        )
-        self.assertEqual([row["ideas_text"] for row in tries], ["picked: lower the number\n"] * 2)
-        # Damaged content costs only the text. The digest and every other value stay.
-        (self.path / trace.CONTENT / tries[0]["ideas"]).write_text("damaged")
-        stages.write(self.path)
-        again = [row for row in load(self.path)["worker_behaviour"]["records"] if row["call"] == "1-3"]
-        self.assertEqual(again, [dict(row, ideas_text=None) for row in tries])
+        self.assertEqual([row["version_counts"]["scratch"] for row in tries], [1, 0])
+        self.assertEqual([list(row["final_files"]) for row in tries], [["notes.md"]] * 2)
 
     def test_the_command_rebuilds_the_same_files(self):
         self.start()
@@ -504,17 +506,6 @@ class Unchanged(Case):
         for name in ("storage", "serialization"):
             self.assertEqual(METHODS[name], f"prismtrace:{name}.py")
             self.assertEqual(source(METHODS[name]), Path(trace.__file__).with_name(f"{name}.py").read_text())
-
-    def test_the_ideas_file_is_reserved(self):
-        for changes in (
-            dict(artifact="ideas.md"),
-            dict(artifact="Ideas.md"),
-            dict(support={"ideas.md": ""}, statement=[]),
-            dict(support={"ideas.md/x": ""}, statement=[]),
-        ):
-            with self.assertRaisesRegex(ValueError, "ideas.md"):
-                replace(demo(), **changes)
-        self.assertEqual(replace(demo(), support={"docs/ideas.md": ""}).artifact, "candidate.json")
 
 
 class LiveAdapter(Case):

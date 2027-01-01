@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import json
 import os
@@ -9,6 +10,7 @@ import threading
 import time
 import unittest
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -48,15 +50,17 @@ assert os.listdir('.') == []
 assert os.path.dirname(os.getcwd()) == os.path.dirname(os.environ['HOME'])
 assert os.environ['CODEX_HOME'] == os.environ['HOME'] + '/cli'
 assert sys.stdin.read() == 'request'
-assert '--no-subagents' in sys.argv
-assert '--web-search' in sys.argv and 'disabled' in sys.argv
+assert 'agents.enabled=false' in sys.argv and 'web_search="disabled"' in sys.argv
 assert '--ephemeral' in sys.argv and '--ignore-user-config' in sys.argv and '--ignore-rules' in sys.argv
 assert 'shell_tool' in sys.argv and 'unified_exec' not in sys.argv
 assert '--sandbox' in sys.argv and 'read-only' in sys.argv
 assert 'default_permissions="track"' not in sys.argv
 assert 'project_doc_max_bytes=0' in sys.argv and 'skills.bundled.enabled=false' in sys.argv
 assert 'forced_login_method="chatgpt"' in sys.argv
-assert 'model_provider="openai"' in sys.argv
+assert 'model_provider="prismcore"' in sys.argv
+(service,) = [arg for arg in sys.argv if arg.startswith('model_providers.')]
+assert 'https://chatgpt.com/' in service and 'requires_openai_auth=true' in service
+assert 'request_max_retries=0' in service and 'stream_max_retries=0' in service
 assert not {'OPENAI_API_KEY', 'CODEX_API_KEY', 'CODEX_ACCESS_TOKEN'} & os.environ.keys()
 with open(__file__ + '.log', 'a') as out:
     print(os.getcwd(), file=out)
@@ -83,8 +87,8 @@ assert 'project_doc_max_bytes=0' in args and 'skills.bundled.enabled=false' in a
 disabled = {args[n + 1] for n, a in enumerate(args) if a == '--disable'}
 assert not disabled & {'shell_tool', 'code_mode', 'code_mode_only', 'code_mode_host'}, 'agents keep the shell'
 assert {'apps', 'plugins', 'memories', 'multi_agent', 'multi_agent_v2'} <= disabled
-assert '--no-subagents' in args and '--no-read-memories' in args
-assert args[args.index('--web-search') + 1] == 'disabled'
+assert 'agents.enabled=false' in args and 'memories.use_memories=false' in args
+assert 'web_search="disabled"' in args and 'model_reasoning_effort="high"' in args
 home = pathlib.Path(os.environ['CODEX_HOME'])
 assert cwd not in home.parents and home != cwd, 'the Codex home is outside the workspace'
 assert os.environ['HOME'] == str(cwd) and os.environ['TMPDIR'] == str(cwd / '.tmp')
@@ -835,6 +839,10 @@ class RealCli(unittest.TestCase):
         for payload in server.requests:
             text = json.dumps(payload)
             self.assertNotIn("Contributor instructions", text)
+            shown = json.dumps("`candidate.json`:\n\n```\n[0,0,0]\n```")[1:-1]
+            self.assertEqual(shown in text, responses.role(payload) == "summary")
+            # The toolchain brings a working python3. The placeholders of macOS do not run.
+            self.assertEqual("do not run here: `cc`" in text, responses.role(payload) == "summary")
             if responses.role(payload) == "summary":
                 self.assertIn("Work only inside this directory", text)
                 check_agent_tools(payload)
@@ -943,9 +951,46 @@ class RealCli(unittest.TestCase):
             provider = self.provider(server)
             for answer["now"], fault in cases:
                 with self.subTest(answer["now"]):
+                    server.requests.clear()
                     reply = provider.call(work, threading.Event())
+                    self.assertEqual(len(server.requests), 1)
                     self.assertEqual((reply.fault, reply.refused), (fault, True), reply.diagnostic)
                     self.assertNotEqual(reply.error, "turn failed")
+
+    def test_a_live_call_uses_the_login_and_is_sent_once(self):
+        """The live settings with a made-up ChatGPT login. The sandbox allows only the local server."""
+        claims = {"chatgpt_plan_type": "plus", "chatgpt_account_id": "a", "chatgpt_user_id": "u"}
+        claims = {"email": "a@example.com", "exp": 9_999_999_999, "https://api.openai.com/auth": claims}
+        parts = [base64.urlsafe_b64encode(json.dumps(part).encode()) for part in ({"alg": "none"}, claims)]
+        token = ".".join([*(part.decode().rstrip("=") for part in parts), "x"])
+        tokens = dict(id_token=token, access_token=token, refresh_token="x", account_id="a")
+        saved = self.root / "auth.json"
+        now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        saved.write_text(json.dumps(dict(auth_mode="chatgpt", tokens=tokens, last_refresh=now)))
+        answer = {}
+
+        def local(binary, root, auth, port):
+            return sandbox(binary, root, auth=auth, port=port or server.server_port)
+
+        refuse = dict(refuse=lambda payload: answer["now"], login=f"Bearer {token}")
+        with responses.serve(self.respond, **refuse) as server:
+            provider = self.provider(server)
+            provider.port, provider.auth = None, saved
+            with (
+                patch("prismcore.providers.codex.CHATGPT", server.endpoint),
+                patch("prismcore.providers.codex.sandbox", local),
+            ):
+                for answer["now"], fault in (
+                    ((500, "busy"), "transient"),
+                    ((429, "Too many"), "limit"),
+                    ("drop", "transient"),
+                    (None, ""),
+                ):
+                    with self.subTest(answer["now"]):
+                        server.requests.clear()
+                        reply = provider.call(Request("root", "", 0, "request"), threading.Event())
+                        self.assertEqual((reply.fault, len(server.requests)), (fault, 1), reply.diagnostic)
+        self.assertEqual(len(reply.body["directions"]), 2)
 
     def test_dropped_connection_is_retried_in_the_same_workspace(self):
         seen = []
@@ -967,6 +1012,9 @@ class RealCli(unittest.TestCase):
             cfg = Config.profile("solo", rounds=1, model=MODEL)
             report = Run(self.root / "run", cfg, demo(), self.provider(server)).execute()
         self.assertEqual((report["stop"], report["calls"]["worker"]), ("rounds", 2))
+        # The second try is shown the file as the first one left it.
+        self.assertEqual(["```\n[0,0,0]\n" in text for text in seen], [True, True, False, False])
+        self.assertEqual(["```\n[5,5,3]\n" in text for text in seen], [False, False, True, True])
         self.assertEqual((report["winner"]["artifact"], report["winner"]["summary"]), ("[5,5,3]\n", "kept"))
         # The dropped call had generated a tool call, so it is charged by estimate.
         self.assertGreater(report["usage"]["estimated"], 0)

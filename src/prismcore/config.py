@@ -10,6 +10,17 @@ DAY = 86400  # The reference setting caps a run at 24 hours (paper, Appendix D).
 SCRIPTED = dict(reserve=256, max_response=128, grace=1, backoff=0.05, outage=2, call_failures=3)
 # The offline demo is small, and says so here. No other profile has a budget or a round count.
 DEMO = dict(rounds=3, tokens=10_000, evaluations=10_000, ordered=True)
+ORCHESTRATIONS = ("polyphonic", "fork-flush")
+# Who decides on an offer: each track's orchestrator, or one of the paper's two rules without one.
+EXCHANGES = ("orchestrator", "score", "combine")
+HARNESSES = ("codex", "claude", "cursor")
+PROFILES = {
+    "reference": dict(wall=DAY),
+    "custom": dict(wall=DAY),
+    "solo": dict(k=1, depth=0, schedule="off"),
+    "fork-flush": dict(method="fork-flush", k=4, depth=1, directions=False, schedule="off", wall=DAY),
+    "offline": DEMO,
+}
 
 
 def positive(value, integer=True):
@@ -27,8 +38,12 @@ class Config:
     evaluations: int | None = None
     prices: dict | None = None
     cost: float | None = None
+    method: str = "polyphonic"
+    directions: bool = True
+    exchange: str = "orchestrator"
     schedule: str = "tokens"
     levels: dict = field(default_factory=dict)
+    harness: str = "codex"
     effort: str = "high"
     model: str = "scripted"
     seed: int = 17
@@ -84,18 +99,31 @@ class Config:
             or not self.model.strip()
         ):
             raise ValueError("invalid model or effort")
-        if any(type(x) is not bool for x in (self.hard, self.ordered, self.live)):
+        if any(type(x) is not bool for x in (self.hard, self.ordered, self.live, self.directions)):
             raise ValueError("invalid switch")
-        if self.profile_name not in ("reference", "solo", "offline"):
+        for name, known in (("method", ORCHESTRATIONS), ("exchange", EXCHANGES), ("harness", HARNESSES)):
+            if getattr(self, name) not in known:
+                raise ValueError(f"{name} must be one of {', '.join(known)}")
+        if self.profile_name not in PROFILES:
             raise ValueError("unknown profile")
         if self.profile_name == "reference" and (
-            (self.k, self.depth, self.effort) != (3, 2, "high") or self.wall > DAY
+            (self.k, self.depth, self.effort) != (3, 2, "high")
+            or self.wall > DAY
+            or (self.method, self.directions, self.exchange) != ("polyphonic", True, "orchestrator")
         ):
-            raise ValueError("reference requires K=3 depth=2, high effort and at most 24 hours")
+            raise ValueError(
+                "reference requires K=3 depth=2, high effort, directions, orchestrator decisions and "
+                "at most 24 hours. Use the custom profile for anything else"
+            )
+        if self.method == "fork-flush" and (
+            (self.depth, self.directions, self.schedule, self.rounds) != (1, False, "off", inf)
+            or self.tokens == inf
+        ):
+            raise ValueError("fork-flush needs depth=1, no directions, schedule off, tokens and no rounds")
         if self.profile_name == "solo" and self.depth:
             raise ValueError("solo requires a single track")
         if self.live and (self.profile_name == "offline" or self.model == "scripted"):
-            raise ValueError("live requires a named profile and explicit model")
+            raise ValueError("live requires a profile other than offline and an explicit model")
         if self.live and self.ordered:
             raise ValueError("dispatch-order commits are for scripted runs")
         if not isinstance(self.levels, dict):
@@ -133,15 +161,10 @@ class Config:
 
     @classmethod
     def profile(cls, name, **overrides):
-        settings = {
-            "reference": dict(wall=DAY),
-            "solo": dict(k=1, depth=0, schedule="off"),
-            "offline": DEMO,
-        }
-        if name not in settings:
+        if name not in PROFILES:
             raise ValueError("unknown profile")
         scripted = {} if overrides.get("live") else SCRIPTED
-        return cls(profile_name=name, **(scripted | settings[name] | overrides))
+        return cls(profile_name=name, **(scripted | PROFILES[name] | overrides))
 
     def record(self):
         """The serializable form. An unset bound is null."""

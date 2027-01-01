@@ -1,0 +1,77 @@
+{
+  "public": "Write solution.cpp, a C++17 program that solves the problem in statement.txt. It reads one test case from standard input and writes its solution to standard output. It runs on 15 hidden test cases. For each one it has 1 second of processor time and 512 MB of memory, on one core. The score of a test case is the points that statement.txt describes, divided by 100. A test case scores 0 if the program fails, exceeds a limit or prints an invalid solution. The task score is the mean over all test cases. Higher is better. Compile with `/Library/Developer/CommandLineTools/usr/bin/clang++ -isysroot /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk -O2 -std=gnu++17 -I . solution.cpp -o solution`. Only solution.cpp is scored.",
+  "metric": "max",
+  "artifact": "solution.cpp",
+  "initial": {
+    "file": "initial/cs45.cpp"
+  },
+  "support": {
+    "statement.txt": {
+      "file": "${FRONTIERCS}/algorithmic/problems/45/statement.txt"
+    },
+    "bits/stdc++.h": {
+      "file": "bits/stdc++.h"
+    }
+  },
+  "statement": [
+    "statement.txt"
+  ],
+  "training": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15
+  ],
+  "evaluator": {
+    "entry": [
+      "${PYTHON}",
+      "driver.py",
+      "--problem",
+      "${FRONTIERCS}/algorithmic/problems/45",
+      "--data",
+      "4857c5515c54ea38c1f4da4a90635da45ff5810b7748eaa19e48521a1f491b6b",
+      "--tools",
+      "/Library/Developer/CommandLineTools",
+      "--measure",
+      "points",
+      "--jobs",
+      "1"
+    ],
+    "files": {
+      "driver.py": "driver.py",
+      "bits/stdc++.h": "bits/stdc++.h",
+      "chk.cc": "${FRONTIERCS}/algorithmic/problems/45/chk.cc",
+      "testlib.h": "${FRONTIERCS}/algorithmic/judge/include/testlib.h"
+    },
+    "toolchain": [
+      "/Library/Developer/CommandLineTools"
+    ],
+    "check": [
+      "/Library/Developer/CommandLineTools/usr/bin/clang++",
+      "-isysroot",
+      "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk",
+      "-x",
+      "c++",
+      "/dev/null",
+      "-shared",
+      "-o",
+      "check.out"
+    ],
+    "limits": {
+      "time": 2,
+      "cpu": 1,
+      "memory": 536870912
+    }
+  }
+}

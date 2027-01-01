@@ -17,7 +17,7 @@ It runs locally, has no runtime dependencies and defaults to a deterministic off
 
 - Python 3.11 or later on a POSIX system
 - macOS for tasks with their own evaluator and for live execution, which rely on `sandbox-exec`
-- Codex CLI with a saved ChatGPT login, for live execution only
+- Codex CLI with a saved ChatGPT login, Claude Code with a saved Claude subscription login or a subscription token, or the Cursor CLI with a saved subscription login, for live execution only
 
 ## Installation
 
@@ -49,7 +49,13 @@ prismcore run runs/reference --profile reference --tokens 20000
 prismcore run runs/squared --task examples/task.json --profile solo --rounds 3
 ```
 
-`examples/kernel` scores executable candidates against a local checkout of a public performance task. See [its README](examples/kernel/README.md).
+The benchmarks of the paper run against local copies of their public data. Each has a README with the setup:
+
+| Example | Tasks |
+|---|---|
+| [`examples/kernel`](examples/kernel/README.md) | The performance take-home: a Python program that builds a kernel |
+| [`examples/frontiercs`](examples/frontiercs/README.md) | FrontierCS 0, 45, 46 and 167: C++ programs |
+| [`examples/frontieror`](examples/frontieror/README.md) | FrontierOR martin, wang, wu and roberti: Python programs with NumPy |
 
 Each run needs a new output directory. Runs contain task and evaluator records, so keep them private. `runs/` is ignored by Git.
 
@@ -75,7 +81,11 @@ Use `prismcore <command> --help` for all options.
 |---|---|---|
 | `offline` | 9 tracks by default, configurable | The demo: three rounds and a small budget with the scripted provider |
 | `reference` | 9 tracks, high effort, 24 hour ceiling | The complete search behavior. Needs a token budget |
+| `custom` | Any topology, 24 hour ceiling | Other widths and the paper's ablations |
+| `fork-flush` | 4 branches, then the best one alone, with forks at 33% and 66% | The paper's multi-agent control. Needs a token budget |
 | `solo` | 1 track, no exchange | Small tasks. Needs a bound such as `--rounds` |
+
+Three switches turn parts of the method off, for comparisons: `--no-directions`, `--exchange score|combine` and `--schedule off`. See [comparisons](docs/usage.md#comparisons).
 
 Live model calls happen only with `--live`, a named profile, an explicit model, a token budget, a reservation, a maximum response and the retry limits. See [live execution](docs/usage.md#explicit-live-execution) before enabling them.
 
@@ -102,4 +112,7 @@ The test suite is offline and makes no model calls. Some tests are skipped unles
 |---|---|
 | Sandboxed candidate processes | macOS, and a shell that is not itself sandboxed |
 | Real Codex CLI against a local stand-in server | Codex CLI installed with its saved model catalog. No login is used |
+| Real Claude Code against a local stand-in server | Claude Code installed. No login is used |
+| Real Cursor CLI against a local stand-in server | A current Cursor CLI, or its path in `PRISMCORE_TEST_CURSOR`. No login is used. Workspaces appear briefly in `~/.prismcore/calls` |
 | Kernel example | `KERNEL_TAKEHOME` set to a local checkout |
+| FrontierCS and FrontierOR on the real data | `FRONTIERCS`, or `FRONTIEROR_DATA` and `FRONTIEROR_PYTHON`, set as in their READMEs |

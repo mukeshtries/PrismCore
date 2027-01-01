@@ -7,7 +7,9 @@ import shlex
 URL = re.compile(r"\b[a-z][a-z0-9+.-]*://[^\s'\"<>|;)]+", re.IGNORECASE)
 # An absolute, home-relative or parent-relative path, not one in the middle of a longer word.
 PATH = re.compile(r"(?<![\w/.~-])(?:~[\w.-]*|\.\.)?(?:/[\w.+@%~-]+)+/?|(?<![\w/.~-])(?:~|\.\.)(?![\w.])")
-DENIED = re.compile(r"operation not permitted|permission denied|denied by sandbox", re.IGNORECASE)
+DENIED = re.compile(
+    r"operation not permitted|permission denied|denied by sandbox|blocked by network allowlist", re.IGNORECASE
+)
 SHELLS = ("sh", "bash", "zsh", "dash")
 # Directories of the operating system's own commands, and devices every process may use.
 SYSTEM = ("/bin", "/usr/bin", "/sbin", "/usr/sbin")
@@ -48,13 +50,26 @@ def outside(command, workspace, allowed):
     return found
 
 
+def finding(call, command, code, evidence):
+    who = {key: call[key] for key in ("call", "actor", "role")}
+    return who | dict(command=command, exit_code=code, evidence=evidence)
+
+
 def audit(calls, allowed=()):
     """One finding per recorded command that tried to reach outside its workspace."""
     findings = []
     for call in calls:
         workspace = call["workspace"]
         for event in call["events"]:
-            command = event.get("command")
+            command, path = event.get("command"), event.get("path")
+            if isinstance(path, str) and workspace:
+                # A file tool names one path and runs no command.
+                target = os.path.normpath(os.path.join(workspace, path))
+                if inside(target, [workspace, *allowed]):
+                    continue
+                command, evidence = f"{event.get('type')} {path}", [f"names {path}"]
+                findings.append(finding(call, command, None, evidence))
+                continue
             if event.get("type") != "command_execution" or not isinstance(command, str):
                 continue
             evidence = (
@@ -64,14 +79,5 @@ def audit(calls, allowed=()):
             if isinstance(output, str):
                 evidence += [f"output: {line.strip()}" for line in output.splitlines() if DENIED.search(line)]
             if evidence:
-                findings.append(
-                    dict(
-                        call=call["call"],
-                        actor=call["actor"],
-                        role=call["role"],
-                        command=command,
-                        exit_code=event.get("exit_code"),
-                        evidence=evidence,
-                    )
-                )
+                findings.append(finding(call, command, event.get("exit_code"), evidence))
     return findings

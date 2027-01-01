@@ -78,8 +78,8 @@ def decoded(data):
 class Watch:
     """The files of one try of one worker call."""
 
-    def __init__(self, tracer, work, given, artifact, ideas, labels):
-        self.tracer, self.work, self.artifact, self.ideas = tracer, Path(work), artifact, ideas
+    def __init__(self, tracer, work, given, artifact, labels):
+        self.tracer, self.work, self.artifact = tracer, Path(work), artifact
         self.labels, self.texts = labels, given
         self.given = {path: digest(text) for path, text in given.items()}
         # The last recorded content of each path. The event log already holds the given files.
@@ -95,8 +95,6 @@ class Watch:
     def kind(self, path):
         if path == self.artifact:
             return "candidate"
-        if path == self.ideas:
-            return "ideas"
         return "given" if path in self.given else "scratch"
 
     def begin(self):
@@ -221,7 +219,6 @@ class Watch:
             "final",
             [self.texts[self.artifact]] if unchanged else [],
             candidate=candidate,
-            ideas=self.current.get(self.ideas),
             files=files | dict.fromkeys(self.large),
         )
 
@@ -260,12 +257,12 @@ class Tracer:
         self.trace.append(op, data | dict(time=time.time(), tokens=self.tokens()), contents)
 
     @contextmanager
-    def watch(self, work, given, artifact, ideas, labels):
+    def watch(self, work, given, artifact, labels):
         """Record the versions of a workspace while the block runs. Labels name its call and try."""
         watch = None
         if self.trace is not None:
             with self.guarded():
-                watch = Watch(self, work, given, artifact, ideas, labels)
+                watch = Watch(self, work, given, artifact, labels)
                 watch.begin()
         try:
             yield

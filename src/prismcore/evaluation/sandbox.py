@@ -1,9 +1,11 @@
 """Launcher for one untrusted candidate process. A trusted driver runs it as a standalone script.
 
-    python sandbox.py --time S --cpu S --memory BYTES [--read PATH]... --root DIR --report FILE -- command...
+    python sandbox.py --time S --cpu S --memory BYTES [--read PATH]... [--stdin FILE] --root DIR --report FILE
+        -- command...
 
 The command runs with DIR as its working directory. It can read and write DIR, read and execute the
---read paths, and reach nothing else: no other files, no network. Every limit is passed in by the
+--read paths, and reach nothing else: no other files, no network. FILE for --stdin may lie outside:
+the command gets it already open, and no path to it. Every limit is passed in by the
 caller, which takes it from the task. The outcome is written to FILE as JSON.
 """
 
@@ -55,7 +57,7 @@ def limit(name, value):
         return False
 
 
-def run(command, root, reads, seconds, cpu, memory):
+def run(command, root, reads, seconds, cpu, memory, stdin=os.devnull):
     if not supported():
         raise ValueError("candidate processes require macOS sandbox-exec")
     root = Path(root).resolve()
@@ -68,15 +70,16 @@ def run(command, root, reads, seconds, cpu, memory):
         limit("RLIMIT_FSIZE", memory)  # No file a candidate writes may exceed its memory limit.
         os.write(enforced[1], b"1" if limit("RLIMIT_AS", memory) else b"0")
 
-    start = time.monotonic()
-    proc = subprocess.Popen(
-        ["/usr/bin/sandbox-exec", "-p", policy(root, reads), *command],
-        cwd=root,
-        env={"HOME": str(root), "TMPDIR": str(root), "PATH": ""},
-        stdin=subprocess.DEVNULL,
-        start_new_session=True,
-        preexec_fn=restrict,
-    )
+    with open(stdin, "rb") as source:
+        start = time.monotonic()
+        proc = subprocess.Popen(
+            ["/usr/bin/sandbox-exec", "-p", policy(root, reads), *command],
+            cwd=root,
+            env={"HOME": str(root), "TMPDIR": str(root), "PATH": ""},
+            stdin=source,
+            start_new_session=True,
+            preexec_fn=restrict,
+        )
     os.close(enforced[1])
     status = "ok"
     try:
@@ -115,12 +118,13 @@ def main(argv=None):
     cli.add_argument("--root", required=True)
     cli.add_argument("--report", required=True)
     cli.add_argument("--read", action="append", default=[])
+    cli.add_argument("--stdin", default=os.devnull)
     cli.add_argument("--time", type=float, required=True)
     cli.add_argument("--cpu", type=float, required=True)
     cli.add_argument("--memory", type=int, required=True)
     cli.add_argument("command", nargs="+")
     args = cli.parse_args(argv)
-    report = run(args.command, args.root, args.read, args.time, args.cpu, args.memory)
+    report = run(args.command, args.root, args.read, args.time, args.cpu, args.memory, args.stdin)
     Path(args.report).write_text(json.dumps(report))
 
 

@@ -8,6 +8,8 @@ from ..workers.protocol import validate_decisions
 
 # The owners of a combination's two candidates: the track's own best, whoever wrote it, and the offered one.
 OURS, OFFER = "OURS", "OFFER"
+# The generic instruction of a combination that no orchestrator wrote.
+NOTE = "Combine the strengths of OURS and OFFER in one candidate."
 
 
 def better(metric, a, b):
@@ -44,7 +46,7 @@ class Track:
     history: list = field(default_factory=list)
     pair: tuple | None = None
     round: int = 0
-    seen: set = field(default_factory=set)
+    spent: int = 0  # Tokens charged to this track since it last started from another one.
     queue: list = field(default_factory=list)
     served: bool = False
     busy: bool = False
@@ -63,7 +65,9 @@ class Track:
 class Tree:
     def __init__(self, cfg, names=None):
         self.cfg = cfg
-        self.nodes = [p for d in range(cfg.depth) for p in product(range(cfg.k), repeat=d)]
+        # The upper orchestrators. Without directions there is nothing for them to do.
+        depth = cfg.depth if cfg.directions else 0
+        self.nodes = [p for d in range(depth) for p in product(range(cfg.k), repeat=d)]
         paths = list(product(range(cfg.k), repeat=cfg.depth))
         self.leaves = names or [".".join(str(n + 1) for n in p) or "solo" for p in paths]
         self.paths = dict(zip(self.leaves, paths, strict=True))
@@ -108,6 +112,9 @@ class Schedule:
         self.consumed = set()
         self.offset = 0
 
+    def runs(self, track):
+        return True
+
     def cross(self, tokens, tracks):
         cfg = self.tree.cfg
         if not tracks or tokens >= cfg.tokens:
@@ -131,12 +138,32 @@ class Schedule:
         return events
 
 
+def rule(policy, track, batch, metric):
+    """The decisions of a track without an orchestrator, for the paper's two ablations.
+
+    score: every offer joins the track, which continues from one only if it scores highest.
+    combine: the best offer is combined when it beats the track's best. The others are ignored.
+    """
+    actions = dict.fromkeys(batch, "adopt" if policy == "score" else "ignore")
+    if policy == "combine":
+        top = None
+        for slot, offer in batch.items():
+            if top is None or better(metric, offer.score, batch[top].score):
+                top = slot
+        if better(metric, batch[top].score, track.best.score):
+            actions[top] = "combine"
+    rows = [
+        dict(slot=slot, action=action, reason="rule", note=NOTE if action == "combine" else None)
+        for slot, action in actions.items()
+    ]
+    return {"decisions": rows}
+
+
 def decide(track, batch, response, metric):
     actions = validate_decisions(response, batch)
     if track.pair is not None:
         raise ValueError("unconsumed combination")
     for slot, offer in batch.items():
-        track.seen.add(offer.artifact)
         if actions[slot]["action"] == "adopt":
             track.record(offer, metric, imported=True)
     for slot, action in actions.items():

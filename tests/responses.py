@@ -1,6 +1,7 @@
 """A local stand-in for the Responses API. It plays a scripted model for the real Codex CLI.
 
-No model is reached and no credential is accepted: a request carrying an Authorization header is refused.
+No model is reached and no credential is accepted: a request carrying an Authorization header is refused,
+unless a test makes one up and expects it.
 """
 
 import json
@@ -70,7 +71,7 @@ class Handler(BaseHTTPRequestHandler):
         with server.lock:
             server.requests.append(payload)
             server.authorized += bool(self.headers.get("Authorization"))
-        if self.path != "/v1/responses" or self.headers.get("Authorization"):
+        if self.path != "/v1/responses" or self.headers.get("Authorization") != server.login:
             return self.send_error(400, "stand-in server")
         refused = server.refuse(payload) if server.refuse else None
         if refused == "drop":
@@ -111,14 +112,15 @@ class Handler(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def serve(respond, silent=False, refuse=None):
+def serve(respond, silent=False, refuse=None, login=None):
     """Serve on a free loopback port. `silent` leaves usage out of every response.
 
     `refuse(payload)` may return `(status, message)` to reject the request before any generation, with
-    a dict message sent as a JSON body, or "drop" to lose the connection.
+    a dict message sent as a JSON body, or "drop" to lose the connection. `login` is the one Authorization
+    header that every request must then carry.
     """
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    server.respond, server.silent, server.refuse = respond, silent, refuse
+    server.respond, server.silent, server.refuse, server.login = respond, silent, refuse, login
     server.requests, server.authorized, server.lock = [], 0, threading.Lock()
     thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
     thread.start()

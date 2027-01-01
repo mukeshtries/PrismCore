@@ -85,7 +85,11 @@ def materialize(request, root):
 
 def collect(request, root):
     """Read the artifact the call left behind. Returns the text, or None and the exact reason."""
-    name = request.artifact
+    return read_back(request.artifact, root)
+
+
+def read_back(name, root):
+    """Read one file of a workspace that an agent may have changed. Nothing outside it is ever read."""
     root = Path(root).resolve()
     path = root / name
     if not path.exists() and not path.is_symlink():

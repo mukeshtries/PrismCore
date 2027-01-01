@@ -14,8 +14,6 @@ from prismtrace.serialization import encode, parse
 RESERVED = ("context", "reference", "best", "offers")
 # Files the runtime puts beside a candidate inside those directories.
 RECORDS = ("record.json", "note.md")
-# A worker writes its ideas here, beside the candidate.
-IDEAS = "ideas.md"
 VARIABLE = re.compile(r"\$\{([A-Z_][A-Z0-9_]*)\}")
 
 
@@ -102,13 +100,11 @@ class Task:
             or any(a != b and b.startswith(a + "/") for a in names for b in names)
             or len(set(names)) != len(names)
             or self.artifact in RECORDS
-            # Some file systems ignore case.
-            or any(PurePosixPath(name).parts[0].casefold() == IDEAS for name in names)
             or not all(isinstance(text, str) for text in self.support.values())
         ):
             raise ValueError(
                 f"artifact and support files need distinct relative paths outside {RESERVED}, "
-                f"none may be named {IDEAS}, and the artifact may not be named {' or '.join(RECORDS)}"
+                f"and the artifact may not be named {' or '.join(RECORDS)}"
             )
         if self.statement is not None and (
             not isinstance(self.statement, list)

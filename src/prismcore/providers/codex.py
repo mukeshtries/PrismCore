@@ -12,7 +12,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 from contextlib import contextmanager
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -21,11 +20,13 @@ from urllib.parse import urlsplit
 
 from prismtrace.serialization import encode, parse
 
-from ..process import kill
 from ..workers.protocol import schema
 from ..workers.protocol import text as one_line
-from .base import Reply, collect, prepare, unstarted
+from .base import Reply
+from .cli import STATUSES, Cli, LoginError, missing_programs, try_programs
 
+# The service of a ChatGPT plan. An API key is billed at another address.
+CHATGPT = "https://chatgpt.com/backend-api/codex"
 # What an agent needs: the shell, reached through code mode by current models.
 SHELL = ("shell_tool", "shell_snapshot", "code_mode", "code_mode_only", "code_mode_host")
 DISABLED = (
@@ -89,11 +90,7 @@ REQUIRED_FLAGS = (
     "--skip-git-repo-check",
     "--sandbox",
     "--cd",
-    "--no-subagents",
-    "--no-read-memories",
-    "--web-search",
     "--disable",
-    "--effort",
     "--model",
     "--strict-config",
 )
@@ -103,10 +100,6 @@ USAGE = {
     "output_tokens": "output",
     "reasoning_output_tokens": "reasoning_subset",
 }
-
-
-class LoginError(ValueError):
-    """The saved login cannot be used."""
 
 
 def check_login(status):
@@ -277,8 +270,6 @@ STATUS = re.compile(
     + r")\b",
     re.I,
 )
-STATUSES = {401: "auth", 403: "auth", 402: "limit", 429: "limit"}
-STATUSES |= dict.fromkeys((408, 409, 425, *range(500, 600)), "transient")
 # How the CLI opens a message about a response that ended early. The server's text may follow.
 INCOMPLETE = re.compile(r"^(?:stream disconnected before completion: )?incomplete response returned", re.I)
 DROPPED = re.compile(r"^(?:stream disconnected|reconnecting)", re.I)
@@ -375,6 +366,19 @@ def track_profile(toolchain):
         "-c",
         "permissions.track.network.enabled=false",
     ]
+
+
+def model_provider(port=None):
+    """Where the CLI sends its requests, and that it never repeats one. The run decides about retries.
+
+    The CLI does not allow these settings on its built-in provider. This one has the same service, for
+    a ChatGPT login only. With a port it is a local server that takes no login.
+    """
+    name, url = ("probe", f"http://127.0.0.1:{port}/v1") if port else ("OpenAI", CHATGPT)
+    fields = dict(name=name, base_url=url, wire_api="responses", requires_openai_auth=not port)
+    fields |= dict(request_max_retries=0, stream_max_retries=0)
+    table = ",".join(f"{key}={encode(value)}" for key, value in fields.items())
+    return ["-c", 'model_provider="prismcore"', "-c", f"model_providers.prismcore={{{table}}}"]
 
 
 def loopback(endpoint):
@@ -491,7 +495,7 @@ class ToolProbe(BaseHTTPRequestHandler):
         self.send_error(400, "Offline tool check finished")
 
 
-class Codex:
+class Codex(Cli):
     """`toolchain` and `check` come from the task: read-only paths and a command that must run.
 
     `endpoint` points the real CLI at a local stand-in Responses server. No login is used and no
@@ -508,6 +512,8 @@ class Codex:
         self.identity = "codex-cli"
         self.ready = False
         self.home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").resolve()
+
+    parse = staticmethod(parse_events)
 
     @staticmethod
     def flags(features):
@@ -590,14 +596,8 @@ class Codex:
             "--ignore-user-config",
             "--ignore-rules",
             "--strict-config",
-            "--no-read-memories",
-            "--no-subagents",
-            "--web-search",
-            "disabled",
             "--model",
             self.model,
-            "--effort",
-            self.effort,
             "--output-schema",
             str(path),
         ]
@@ -607,7 +607,17 @@ class Codex:
             args += ["-c", 'default_permissions="track"', *track_profile(self.toolchain)]
         else:
             args += ["--sandbox", "read-only", *self.flags(DISABLED)]
+        # Config keys, not the newer flags for the same settings, so older CLI versions work too.
+        # --strict-config rejects a key that a version does not know.
         args += [
+            "-c",
+            f"model_reasoning_effort={encode(self.effort)}",
+            "-c",
+            'web_search="disabled"',
+            "-c",
+            "agents.enabled=false",
+            "-c",
+            "memories.use_memories=false",
             "-c",
             'approval_policy="never"',
             "-c",
@@ -621,18 +631,7 @@ class Codex:
         ]
         if catalog:
             args += ["-c", f"model_catalog_json={encode(str(catalog))}"]
-        if port:
-            # A credential-free local endpoint: the preflight probe or a stand-in server.
-            args += [
-                "-c",
-                'model_provider="probe"',
-                "-c",
-                'model_providers.probe={name="probe",wire_api="responses",requires_openai_auth=false,'
-                f'base_url="http://127.0.0.1:{port}/v1",request_max_retries=0,stream_max_retries=0}}',
-            ]
-        else:
-            args += ["-c", 'model_provider="openai"']
-        return [*args, "-"]
+        return [*args, *model_provider(port), "-"]
 
     def verify_tools(self, agent=False):
         """Run the exact command line against a local probe and inspect the tools it offers."""
@@ -706,6 +705,7 @@ class Codex:
                 if result.returncode or not file.is_file() or file.read_text() != "written\n":
                     fail("cannot write a file with a zsh heredoc inside the workspace", result)
                 file.unlink()
+            self.missing = missing_programs(inside("/bin/sh", "-c", try_programs()).stdout)
             # head -c 0 opens a file without reading it, so nothing private is ever printed.
             hidden = [private] + ([self.auth] if self.port is None else [])
             for path in hidden:
@@ -774,64 +774,3 @@ class Codex:
             self.identity = version
             self.ready = True
             return version
-
-    def call(self, request, cancel, root=None):
-        if not self.ready:
-            raise ValueError("preflight required")
-        if cancel.is_set():
-            return unstarted(request, root, error="cancelled", refused=True, fault="interrupted")
-        if root is None:
-            with tempfile.TemporaryDirectory() as root:
-                return self.attempt(request, cancel, root)
-        return self.attempt(request, cancel, root)
-
-    def attempt(self, request, cancel, root):
-        try:
-            with self.session(root, request.role, request.agent) as (args, env, work):
-                prepare(request, work)
-                start = time.monotonic()
-                stdout, stderr, code, interrupted = self.execute(args, env, work, request.prompt, cancel)
-                reply = parse_events(stdout, stderr, code, interrupted)
-                reply.duration = time.monotonic() - start
-                reply.workspace = str(work)
-                if request.artifact:
-                    reply.artifact, reply.artifact_error = collect(request, work)
-                return reply
-        except LoginError as problem:
-            return unstarted(request, root, error=str(problem), refused=True, fault="auth")
-
-    @staticmethod
-    def execute(args, env, work, prompt, cancel):
-        # A file, not a pipe: after a timeout, communicate() may never send the rest of its input.
-        with tempfile.TemporaryFile() as stdin:
-            stdin.write(prompt.encode())
-            stdin.seek(0)
-            proc = subprocess.Popen(
-                args,
-                cwd=work,
-                env=env,
-                stdin=stdin,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                start_new_session=True,
-            )
-        with proc:
-            interrupted = False
-            while True:
-                try:
-                    stdout, stderr = proc.communicate(timeout=0.1)
-                    break
-                except subprocess.TimeoutExpired:
-                    # The run decides when a call ends. The adapter has no time limit of its own.
-                    if cancel.is_set():
-                        interrupted = True
-                        kill(proc)
-                        stdout, stderr = proc.communicate()
-                        break
-            kill(proc)
-            return (
-                stdout.decode(errors="replace"),
-                stderr.decode(errors="replace"),
-                proc.returncode,
-                interrupted,
-            )

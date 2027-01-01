@@ -14,7 +14,7 @@ from pathlib import Path
 
 from .serialization import digest, encode
 from .storage import Store
-from .trace import content, read
+from .trace import read
 
 FOLDER = "prismtrace"
 APPLIED = ("applied", "combine", "redundant")
@@ -47,11 +47,23 @@ def reported(turns, name):
     return sum(counts) if counts and None not in counts else None
 
 
+def model_calls(reply):
+    """The usage of each model call in a try, in order, or None when only totals were reported.
+
+    An agent CLI makes many model calls in one try. A call that was cut off has no usage of its own.
+    """
+    names = dict(
+        input="input", cached_input="cached_input_subset", output="output", thinking="reasoning_subset"
+    )
+    turns = [turn for turn in reply["turns"] if isinstance(turn, dict) and turn.get("model_call")]
+    return [{name: turn.get(key) for name, key in names.items()} for turn in turns] or None
+
+
 class Log:
     """The records of one run, in log order."""
 
     def __init__(self, run):
-        self.run, self.store = run, Store(run)
+        self.store = Store(run)
         self.text = lru_cache(maxsize=64)(self.text)
         rows = self.store.read()
         if not rows or rows[0][0] != "manifest":
@@ -76,6 +88,7 @@ class Log:
         self.uses = Counter()  # Per track and parent: the assignments so far.
         self.seen = {}  # Per artifact: the first candidate that had it.
         self.offers, self.exchanges, self.unserved = {}, [], []
+        self.offered = {track: set() for track in self.paths}  # The artifacts each track was offered.
         self.snapshots, self.evaluations, self.charges, self.finals = [], [], [], []
         self.load_trace(run)
         for op, row in rows[1:]:
@@ -135,6 +148,9 @@ class Log:
             milestone=effect["milestone"],
             open=True,
         )
+        if effect.get("exchange"):
+            taken = effect["exchange"]
+            self.receive(now, taken["milestone"], taken["status"], taken["decisions"])
         if now["role"] == "worker":
             track = now["actor"]
             self.uses[track, now["parent"]] += 1
@@ -163,7 +179,7 @@ class Log:
         call, response = self.calls[args["call"]], self.store.get(args["response"])
         call["open"] = False
         self.tokens = effect["charge"]["cumulative"]
-        self.charge(call, effect)
+        self.charge(call, effect, response)
         # The run offers its milestones before it applies this reply.
         self.cross(effect["triggered"], call)
         if call["role"] == "worker":
@@ -174,7 +190,8 @@ class Log:
             node = () if call["role"] == "root" else tuple(int(n) - 1 for n in call["actor"].split("."))
             self.directions |= {node + (n,): row for n, row in enumerate(effect["directions"])}
         if call["role"] == "receiver":
-            self.receive(call, effect["status"], response)
+            body = response["body"] if effect["status"] in APPLIED else None
+            self.receive(call, call["milestone"], effect["status"], body["decisions"] if body else [])
         if effect.get("evaluation"):
             call["artifact"] = effect["artifact"]
         if effect.get("stop"):
@@ -237,6 +254,9 @@ class Log:
         for event in triggered:
             for track, batch in event["batches"].items():
                 self.offers[track, event["time"]] = batch
+            if event.get("forked"):
+                # Fork-and-Flush: every branch goes on from the leader's state.
+                self.holds = dict.fromkeys(self.holds, self.holds[event["forked"]])
             self.snapshots.append(
                 dict(
                     milestone=event["time"],
@@ -247,7 +267,7 @@ class Log:
                 )
             )
 
-    def charge(self, call, effect):
+    def charge(self, call, effect, reply):
         spent = effect["charge"]
         self.charges.append(
             dict(
@@ -263,6 +283,7 @@ class Log:
                 estimated=spent["estimated"],
                 simulated=spent["simulated"],
                 cost=spent["cost"],
+                model_calls=model_calls(reply),
                 best=self.best,
             )
             | {"try": call["number"]}
@@ -286,7 +307,6 @@ class Log:
                 if event.get("type") == "command_execution"
             ]
         turns = reply["turns"] if reply else []
-        ideas = final and final["ideas"]
         kinds = Counter(row["kind"] for row in rows)
         self.behaviour.append(
             dict(
@@ -305,32 +325,22 @@ class Log:
                 command_count=None if commands is None else len(commands),
                 commands=commands,
                 tool_events=tools,
-                version_counts={k: kinds[k] for k in ("candidate", "ideas", "scratch", "given")}
-                if traced
-                else None,
+                version_counts={k: kinds[k] for k in ("candidate", "scratch", "given")} if traced else None,
                 versions=[
                     {k: row[k] for k in ("path", "kind", "state", "content", "bytes", "time", "tokens")}
                     for row in rows
                 ]
                 if traced
                 else None,
-                ideas=ideas,
-                ideas_text=self.recorded(ideas),
                 final_candidate=final and final["candidate"],
                 final_files=final and final["files"],
             )
             | {"try": call["number"]}
         )
 
-    def recorded(self, key):
-        """The text of a trace content, or None when there is none or it cannot be read."""
-        try:
-            return content(self.run, key) if key else None
-        except (OSError, ValueError):
-            return None
-
-    def receive(self, call, status, reply):
-        track, time = call["actor"], call["milestone"]
+    def receive(self, call, time, status, rows):
+        """One batch of offers, decided by the track's orchestrator or by a rule."""
+        track = call["actor"]
         path = self.paths[track]
 
         def order(slot):
@@ -343,7 +353,7 @@ class Log:
         slots = sorted(batch, key=order)
         decisions = {}
         if status in APPLIED:
-            decisions = {row["slot"]: row for row in reply["body"]["decisions"]}
+            decisions = {row["slot"]: row for row in rows}
         actions = {slot: row["action"] for slot, row in decisions.items()}
         own = self.holds[track]
         for slot in slots:
@@ -353,6 +363,9 @@ class Log:
                 self.holds[track] = batch[slot]
         for slot in slots:
             offer = batch[slot]
+            artifact = self.candidates[offer]["artifact"]
+            repeated = artifact in self.offered[track]
+            self.offered[track].add(artifact)
             self.exchanges.append(
                 dict(
                     track=track,
@@ -370,6 +383,7 @@ class Log:
                     offer=offer,
                     offer_author=self.candidates[offer]["author"],
                     offer_score=self.score(offer),
+                    offered_before=repeated,
                     own_after=self.holds[track],
                     own_after_score=self.score(self.holds[track]),
                 )

@@ -161,9 +161,9 @@ class Runtime(unittest.TestCase):
         report = self.run_case(
             cfg,
             script,
-            pause_when=lambda state: state.calls["receiver"]
-            + sum(r.role == "receiver" for r, *_ in state.active.values())
-            == 9,
+            pause_when=lambda state: (
+                state.calls["receiver"] + sum(r.role == "receiver" for r, *_ in state.active.values()) == 9
+            ),
         )
         self.assertEqual(report["milestones"], fixture["expected_milestones_percent"])
         self.assertEqual(report["usage"]["simulated"], fixture["expected_cumulative_after_each_row"][-1])

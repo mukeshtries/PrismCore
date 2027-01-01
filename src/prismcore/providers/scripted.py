@@ -75,7 +75,7 @@ class Scripted:
             method = FAMILIES[n % len(FAMILIES)]
             rows.append(
                 dict(
-                    representation=f"{parent} / {method} {n+1}",
+                    representation=f"{parent} / {method} {n + 1}",
                     construction=f"Build from the parent using {method}",
                     improvement=f"Use instance feedback to prioritize {method}",
                 )
@@ -95,9 +95,8 @@ class Scripted:
         combined = False
         for slot in slots:
             folder = work / "offers" / slot
-            offer = parse((folder / "record.json").read_text())
             action, note = "ignore", None
-            if not combined and cls.code(folder).read_text() != best and not offer["seen"]:
+            if not combined and cls.code(folder).read_text() != best:
                 combined = True
                 action = "combine"
                 note = "Transfer the reference coordinate that best reduces the median absolute error."

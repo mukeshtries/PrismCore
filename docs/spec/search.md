@@ -15,7 +15,7 @@ A worker is an agent in a private workspace, never a text completion.
 
 1. Choose the starting candidate. Ordinarily choose among the local best-scoring candidates. Use the best with stable first-seen ties as a deterministic default. A pending combination overrides this choice once.
 2. Build the workspace: the starting candidate at the task's artifact filename, the evaluation feedback of that candidate, the task's public support files, and every earlier attempt of this track, one line each with score, status, summary and change. A combination adds exactly one reference candidate, its record, the integration note and the owner of each of the two candidates. A worker never sees another track's direction. The prompt carries the public task, the fixed direction and the isolation instruction. Use a fresh agent invocation.
-3. The worker edits the artifact file in place. It makes one change per round, checks it, and stops, whether the score went up or down. A worker that finds `ideas.md` already in its workspace is continuing a round that was cut off, and finishes that change instead of picking another. After it exits, read that file and submit it to the task evaluator. Its final message carries only a summary and the change. Record the attempt, score, instance feedback, summary, last change, parent, reference if any, and local and global improvement separately. A cache hit still records an attempt. Preserve useful feedback about failures for the next round.
+3. The worker edits the artifact file in place. Its instruction is the paper's single one: improve the candidate and submit it for evaluation. How it works is its own choice, so the prompt sets no rule on ideas, variants or measuring. A worker whose round was cut off is told that the file may already hold its unfinished edits. After it exits, read that file and submit it to the task evaluator. Its final message carries only a summary and the change. Record the attempt, score, instance feedback, summary, last change, parent, reference if any, and local and global improvement separately. A cache hit still records an attempt. Preserve useful feedback about failures for the next round.
 4. Continue independently. A worse proposal cannot erase a better local candidate. Never attribute an imported score to new worker effort. No model call is needed to select the best.
 
 ## Exchange clock
@@ -40,6 +40,20 @@ Ownership is decided once, when the combination is created after the adoptions, 
 
 A combination by itself grants no permanent adoption. Retain only the resulting evaluated proposal through ordinary selection. Use the task's comparator everywhere, including group selection and final output.
 
+## Ablations and the control
+
+The paper compares the method with these. Each is a setting, and everything else stays the same.
+
+| Setting | Effect |
+|---|---|
+| `directions: false` | No direction calls. Every track gets the public task alone. Groups and exchanges stay. |
+| `exchange: score` | No receiving orchestrator. Every offer joins the track, which continues from one only if it scores highest. |
+| `exchange: combine` | No receiving orchestrator. The best offer is combined, with one generic note, when it beats the track's best. The others are ignored. |
+| `schedule: off` | Independent tracks. |
+| `method: fork-flush` | Fork-and-Flush (Cai et al. 2026, arXiv 2610.07447). K branches start from the same state. When each has spent 6% of the budget, the best one continues alone. At 33% and at 66% its state is copied to all K branches, which explore again. The other branches' work is discarded. Every worker call is a fresh agent. |
+
+A rule makes no model call. It decides on a queued batch when the track starts its next round, on the same frozen offers that an orchestrator would see, and the decision is logged with the start of that round.
+
 ## End of a run
 
 A run ends when its shared budget is spent. A round count is optional and unbounded by default, and a run with one also ends when every track completes it. At least one finite bound is required among tokens, wall time, cost and rounds. Export the best eligible evaluated artifact across the run, its score, provenance and stop reason. Report no valid solution if none exists.
@@ -56,8 +70,8 @@ The paper is silent on these. Each takes the simplest option.
 | Identical-content combination | Redundant. Log a no-op. |
 | L above two | Require explicit additional level schedules. At level d, offer the best per sibling subtree under the d-th ancestor. |
 | Round schedule | A track waits at a round milestone until every track reaches it. Only this schedule couples tracks. |
-| Workspace layout | Candidate and support files at the workspace root. Runtime files under `context/`, the reference under `reference/`, the receiver's files under `best/` and `offers/<slot>/`. A worker writes its ideas to `ideas.md` at the root. A task may not use those five names for its files. |
-| Candidate metadata | `record.json` beside each candidate the worker did not write: in `best/`, `offers/<slot>/` and `reference/`. Each role has a fixed list of candidate fields in `workers/worker.py`, and a field that is not listed is never written. Worker: id, score, status, summary, change, owner. Receiver: id, score, status, summary, change, author, direction, and for an offer its slot and whether this track has seen the candidate before. A task may not name its artifact `record.json` or `note.md`. |
+| Workspace layout | Candidate and support files at the workspace root. Runtime files under `context/`, the reference under `reference/`, the receiver's files under `best/` and `offers/<slot>/`. A task may not use those four names for its files. |
+| Candidate metadata | `record.json` beside each candidate the worker did not write: in `best/`, `offers/<slot>/` and `reference/`. Each role has a fixed list of candidate fields in `workers/worker.py`, and a field that is not listed is never written. Worker: id, score, status, summary, change, owner. Receiver: id, score, status, summary, change, author, direction and, for an offer, its slot. A task may not name its artifact `record.json` or `note.md`. |
 | Attempts file | `context/attempts.jsonl`, one JSON object per line with id, score, status, summary and change, and for a receiver also author and direction, for every attempt of the track, oldest first. Adopted candidates are listed too. No window. |
 | Feedback file | `context/feedback.json` with the starting candidate's score, status and per-instance feedback. |
 | Integration note | Written to `reference/note.md` and repeated in the prompt, because the paper passes it through the instruction. The receiver is told to call the two candidates OURS and OFFER, and the worker's prompt says which file is which. |
@@ -84,8 +98,12 @@ The paper is silent on these. Each takes the simplest option.
 | Scripted runs | The scripted provider spends nothing, so a scripted run of any profile takes that provider's accounting values: a 256-token reservation, a 128-token maximum response, one second of export grace, a 0.05 second backoff, a 2 second outage and a limit of 3 failures per call. The offline demo adds three rounds, 10,000 tokens, 10,000 evaluations and dispatch-order commits. A live run has none of these. |
 | Scripted order | Only the offline demo commits in dispatch order, to stay reproducible. `--dispatch-order` is refused for a live run. |
 | Trusted driver | The driver runs unsandboxed and without a time limit of its own. It is part of the task and as trusted as the task. The task's limits apply to the candidate's child process. |
+| Fork-and-Flush forks | A fork waits until no branch is in flight, so that every branch starts from the same state. The budget of a phase counts what each branch was charged. A tie goes to the first branch. |
 | Codex settings beyond the paper's | `--ignore-rules`, `project_doc_max_bytes=0` and `skills.bundled.enabled=false` keep repository instructions and bundled skills out of agent prompts. Image viewing and the sleep tool are off. |
 | Agent tools | Preflight accepts `exec`, `wait` and the two non-blocking notes to the user, which reach nobody in a noninteractive call. Inside code mode it accepts the shell, `apply_patch`, the clock and the MCP resource readers, which list nothing because no server is configured. Anything else stops preflight. |
+| Claude Code tools | The shell and the file tools: `Bash`, `Edit`, `Glob`, `Grep`, `Read` and `Write`. Web search, subagents, skills, memory files and background tasks are off. |
+| Cursor tools | Cursor's servers choose the tools and the CLI cannot limit the list. The CLI's permission rules, hooks and sandbox refuse web tools, MCP, image generation and subagents, and every command and file tool of a direction call. The required answer form is part of the prompt, because the CLI has no schema option. |
+| Small files in the prompt | Small workspace files, up to 8,000 characters in all, are also shown in an agent's prompt. This saves model calls and adds no information: every file stays in the workspace. For Codex and Claude Code the prompt also names common programs that cannot run in the sandbox. Cursor's own skills are kept out, as the bundled skills of the others are. |
 | Shared temp directory | The Codex permission profile also denies `/tmp`, which Codex otherwise leaves writable. An agent's `HOME` and `TMPDIR` point into its workspace. |
 | Stand-in endpoint | A Codex provider pointed at a loopback Responses server uses no login and counts its usage as simulated. Only `http://127.0.0.1:PORT/v1` is accepted. |
-| Access audit scope | A command is reported when it names a path or URL outside its workspace and the task's toolchain, or when its output shows a sandbox denial. System binaries in command position are not reported. The audit reads command text, so it can report a path that was only mentioned and miss one that was computed. |
+| Access audit scope | A command is reported when it names a path or URL outside its workspace and the task's toolchain, or when its output shows a sandbox denial. A file tool is reported when its path is outside. System binaries in command position are not reported. The audit reads command text, so it can report a path that was only mentioned and miss one that was computed. |

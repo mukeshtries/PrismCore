@@ -23,7 +23,7 @@ TEMPLATE = dict(root="split", group="split", receiver="receive", worker="worker"
 # The candidate fields each role may read. A new field stays hidden until it is listed here.
 FIELDS = dict(
     worker=("id", "score", "status", "summary", "change", "owner"),
-    receiver=("id", "score", "status", "summary", "change", "author", "direction", "slot", "seen"),
+    receiver=("id", "score", "status", "summary", "change", "author", "direction", "slot"),
 )
 OWNERS = {OURS: "your track's best candidate", OFFER: "the candidate offered to your track"}
 
@@ -89,9 +89,7 @@ class Context:
         }
         for slot, offer in batch.items():
             contents[f"offers/{slot}/{name}"] = offer.artifact
-            contents[f"offers/{slot}/record.json"] = record(
-                role, offer, slot=slot, seen=offer.artifact in track.seen
-            )
+            contents[f"offers/{slot}/record.json"] = record(role, offer, slot=slot)
         return self.request(
             role,
             track.name,

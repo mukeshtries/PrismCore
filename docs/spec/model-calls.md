@@ -7,10 +7,12 @@ Follows Polyphonic Agents (arXiv 2612.30761), Sections 4 and A.3 and Appendix D 
 | Profile | Scope |
 |---|---|
 | reference | K=3, L=2, fixed directions and both exchange schedules. Same configured model, high reasoning effort for every role, 24 h ceiling. Require an explicit live token budget. |
+| custom | Any topology, the ablations of search.md and any effort. 24 h ceiling. Everything the reference profile refuses goes here. |
+| fork-flush | The paper's multi-agent control: four branches, no directions, no exchange. 24 h ceiling. Requires a token budget. |
 | solo | One worker with the task as its instruction, no direction generator or exchange. |
 | offline | The demo. Scripted provider and deterministic clock. Can exercise any topology. No network or billable model calls. It alone sets a small budget: three rounds, 10,000 tokens, 10,000 evaluations and dispatch-order commits. |
 
-Default CLI execution to offline. Keep live profile selection explicit. Do not shrink a reference run silently. No other profile carries a default budget or round count. A live run must state its reservation, maximum response, backoff, outage and call failure limit, and it must name a task. A scripted run takes the scripted provider's own values. Provide migration-off and round-based schedule switches for controlled comparisons.
+Default CLI execution to offline. Keep live profile selection explicit. Do not shrink a reference run silently. No other profile carries a default budget or round count. A live run must state its reservation, maximum response, backoff, outage and call failure limit, and it must name a task. A scripted run takes the scripted provider's own values. Provide switches for the schedule, the directions and the exchange decision for controlled comparisons.
 
 ## Roles
 
@@ -18,7 +20,7 @@ Default CLI execution to offline. Keep live profile selection explicit. Do not s
 |---|---|---|---|
 | root, group | One tool-free call | Public task with its declared support files inlined, K and the assigned direction if any. Never a candidate, the initial artifact or a score | K directions with representation, construction and improvement |
 | worker | Agent in a private workspace | Prompt with task and direction. Workspace with the starting candidate, its feedback, support files, the track's attempts and an optional reference. In a combination the prompt names the owner of each file | The edited artifact file, plus a final message with summary and change |
-| receiver | Agent in a private workspace | Prompt with task, direction, metric and slots. Workspace with the track's best, one folder per offer, support files and the track's attempts | One decision per slot |
+| receiver, unless an exchange rule decides | Agent in a private workspace | Prompt with task, direction, metric and slots. Workspace with the track's best, one folder per offer, support files and the track's attempts | One decision per slot |
 
 Only direction generation is tool-free. A worker never returns code in a message.
 
@@ -45,7 +47,13 @@ A worker's summary and change are normalized, never required. The runtime owns a
 
 ## Provider contract
 
-Build a deterministic scripted provider plus a noninteractive Codex CLI adapter. Both write the request's files into the call's directory and collect the artifact afterwards. A retry or a resume reuses the workspace in that directory and nothing else. The stand-in endpoint and the saved login share every setup step and differ only in the endpoint and the login itself. Validate supported flags and event fields against the installed CLI before live use. Never use a development session as a worker.
+Build a deterministic scripted provider plus noninteractive adapters for Codex CLI and Claude Code, the two agents of the paper, and for the Cursor CLI. All write the request's files into the call's directory and collect the artifact afterwards. A retry or a resume reuses the workspace in that directory and nothing else. The stand-in endpoint and the saved login share every setup step and differ only in the endpoint and the login itself. Validate supported flags and event fields against the installed CLI before live use. Never use a development session as a worker.
+
+Every model call repeats the CLI's own long instructions, so save the calls that only open small files. After the request's prompt, show an agent the small files of its workspace, smallest first, whole files only, up to 8,000 characters. Read them from the workspace when the try starts, because an earlier try may have edited them, and never through a link. They also stay in the workspace, and the agent keeps every tool. Direction calls get the prompt alone.
+
+For Codex and Claude Code, preflight also tries common programs inside the sandbox, and the prompt names those that do not run. Never open the sandbox further for them, and never ask an agent to check less. Claude Code names dozens of its own configuration files in every model call, so their directory has a short path. Commands can neither read nor write it.
+
+The run decides about every retry, so turn off those of the CLI. For Codex, set `request_max_retries` and `stream_max_retries` to 0. It refuses them on its built-in provider, so define one with the service of a ChatGPT plan, which takes no API key. For Claude Code, set `CLAUDE_CODE_MAX_RETRIES` to 0 and disable its fallback to a request without streaming. It still answers a rejected request with up to three simpler forms of it, which cost nothing. The Cursor CLI has no such setting.
 
 Codex runs each role in one of two ways.
 
@@ -60,11 +68,49 @@ Codex runs each role in one of two ways.
 
 The `track` profile gives read access to `:minimal` and to the task's toolchain paths, write access to the workspace only, no network, and no access to `/tmp`. `CODEX_HOME` and the saved login sit beside the workspace, outside the profile, so agent commands cannot read them. The output schema sits there too. Project instruction files, rule files and bundled skills are not loaded.
 
-Classify a failed call only from the CLI's own words: the last `error` or `turn.failed` event, or stderr when there is no such event. Never read the class from command output, agent messages, ids or usage. A status code counts only where the CLI states one, never as digits inside other text. When the CLI states a status or a dropped connection, the server's text after it does not change the class. An `error` event before a completed turn is a reconnection, not a failure. A finished turn is a success, or unusable output if it has no usable final message.
+Claude Code runs both roles with the same command line. `harness: claude` selects it.
 
-Before spending tokens, preflight both paths against a local probe that receives no prompt and no credential. The direction path must offer no tool. The agent path must offer the shell through code mode and nothing that reaches outside the workspace. Then preflight the same profile with `codex sandbox -P track`: a write inside the workspace succeeds, reads of `CODEX_HOME`, of the saved login and of `/tmp` fail, a loopback connection that succeeds outside fails inside, and the task's toolchain check command runs. Stop with a clear error otherwise. Refuse live mode when the requested isolation cannot be provided.
+| | Direction calls | Agent calls |
+|---|---|---|
+| Tools | None | The shell and the file tools |
+| Command sandbox | Not applicable | Claude Code's own, applied to each command, with no unsandboxed fallback |
+| File tools | Not applicable | Restricted mode keeps them in the workspace |
+| Reads | Not applicable | The workspace, the operating system and the task's toolchain |
+| Writes and network | Not applicable | The workspace only, and no network |
+| Login | The saved subscription login, or a subscription token | The same. A command cannot read it |
 
-The adapter accepts a loopback stand-in endpoint in place of the model provider. It drives the real CLI through the same command line with no login, for tests.
+The login is `CLAUDE_CODE_OAUTH_TOKEN`, which `claude setup-token` prints, or else the one that `claude auth login` saved. Only the CLI reads the saved login: never read or copy it. Each try asks `claude auth status` first and requires a subscription. Never pass `ANTHROPIC_API_KEY` to a live call, and refuse a login that bills an API. The CLI needs the user's home to find the saved login, but its configuration directory is new for each try, which leaves the user's own settings, memory files and plugins out. A command gets the workspace as its home. The model must be a full name, because an alias can change its meaning during a study. The final answer uses `--json-schema`. Tokens written to the prompt cache count as ordinary input, because the price table has no entry for them.
+
+The Cursor CLI also runs both roles with one command line. `harness: cursor` selects it.
+
+| | Direction calls | Agent calls |
+|---|---|---|
+| Tools | Refused: permission rules deny commands and file tools, and the CLI runs in ask mode | The shell and the file tools |
+| Command sandbox | Not applicable | The CLI's own, applied to each command, with `readBoundary: workspace` |
+| File tools | Not applicable | The CLI keeps them in the workspace. Deny rules close the shared temporary folders |
+| Reads | Not applicable | The workspace, the operating system and the task's toolchain |
+| Writes and network | Not applicable | The workspace only, and no network |
+| Login | The saved subscription login | The same. A command cannot read it |
+
+The login is the one that `cursor-agent login` saves in a home used for nothing else, `~/.prismcore/cursor`. No API key is used: none is passed on, and a saved one is refused. The user's own rules, skills, hooks and MCP servers stay out, because they belong to another home. The CLI also reads instruction files from every directory above its workspace. So a workspace moves to `~/.prismcore/calls` while a call runs and comes back when the call ends. A link marks its place, and the next try recovers the files of a process that was killed. Preflight refuses an instruction file above that folder.
+
+The CLI follows its read limit only when Cursor has switched it on for the account. Preflight therefore loads the account's switches, without calling a model, and proves with them that a command cannot read a private file. Every call starts with the same switches. Never use `--force`: it turns the sandbox off without a message.
+
+Keep out the skills that the CLI downloads into its home, and refuse the user's own `~/.cursor` as that home.
+
+Input is the sum of the CLI's uncached, cache read and cache write counts. Record each model call on its own when the counts add up to the CLI's total, and otherwise the total alone. The charge is the same. An interrupted call is charged for each model call that the CLI reported, and for one more with at least the last prompt. Classify a failure only from the error code or the error line that the CLI prints.
+
+Classify a failed Codex call only from the CLI's own words: the last `error` or `turn.failed` event, or stderr when there is no such event. Never read the class from command output, agent messages, ids or usage. A status code counts only where the CLI states one, never as digits inside other text. When the CLI states a status or a dropped connection, the server's text after it does not change the class. An `error` event before a completed turn is a reconnection, not a failure. A finished turn is a success, or unusable output if it has no usable final message.
+
+Before spending tokens, preflight both paths against a local probe that receives no prompt and no credential. The direction path must offer no tool. The agent path must offer the shell through code mode and nothing that reaches outside the workspace. Then preflight the same profile with `codex sandbox -P track`: a write inside the workspace succeeds, reads of `CODEX_HOME`, of the saved login and of `/tmp` fail, a loopback connection that succeeds outside fails inside, and the task's toolchain check command runs. Stop with a clear error otherwise.
+
+For Claude Code, run the exact command line of both roles against a local server that plays a model breaking the rules. It tries to read a private file with the shell and with the file tool, to list and write the shared temporary directory, to write outside the workspace, to read the login from the environment and the keychain, and to reach the server directly and through the sandbox's proxy. Each must fail. A write inside the workspace and the task's toolchain check must work. Also compare the offered tools, the model and the effort with the requested ones.
+
+For Cursor, do the same against a local stand-in service, which also asks for web tools and subagents and requests the instruction files the CLI would send. Each must be refused or empty. The offered tools cannot be compared, because the service and not the CLI chooses them.
+
+Refuse live mode when the requested isolation cannot be provided.
+
+Each adapter accepts a loopback stand-in endpoint in place of the model provider. It drives the real CLI through the same command line with no login, for tests.
 
 ## Preview and report
 

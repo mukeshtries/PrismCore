@@ -17,7 +17,9 @@ def preview(cfg, measured=None):
         root=int(bool(tree.nodes)),
         group=max(0, len(tree.nodes) - 1),
         worker=count * cfg.rounds if bounded else None,
-        receiver=count * (min(len(times), cfg.rounds - 1) if bounded else len(times)),
+        receiver=count * (min(len(times), cfg.rounds - 1) if bounded else len(times))
+        if cfg.exchange == "orchestrator"
+        else 0,
     )
     estimates = {}
     costs = {}
@@ -31,6 +33,9 @@ def preview(cfg, measured=None):
             costs[role] = number * sum(cfg.prices[key] * row[key] for key in cfg.prices) / row["calls"]
     return dict(
         profile=cfg.profile_name,
+        method=cfg.method,
+        directions=cfg.directions,
+        exchange=cfg.exchange if times else None,
         k=cfg.k,
         depth=cfg.depth,
         tracks=count,

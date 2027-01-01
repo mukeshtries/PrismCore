@@ -1,0 +1,132 @@
+{
+  "public": "Write solution.cpp, a C++17 program that solves the problem in statement.txt. It reads one test case from standard input and writes its solution to standard output. It runs on 70 hidden test cases. For each one it has 2 seconds of processor time and 256 MB of memory, on one core. The score of a test case is the packing density, which is the number of occupied cells divided by the area W*H of your rectangle, not the points that statement.txt describes. A test case scores 0 if the program fails, exceeds a limit or prints an invalid solution. The task score is the mean over all test cases. Higher is better. Compile with `/Library/Developer/CommandLineTools/usr/bin/clang++ -isysroot /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk -O2 -std=gnu++17 -I . solution.cpp -o solution`. Only solution.cpp is scored.",
+  "metric": "max",
+  "artifact": "solution.cpp",
+  "initial": {
+    "file": "initial/cs0.cpp"
+  },
+  "support": {
+    "statement.txt": {
+      "file": "${FRONTIERCS}/algorithmic/problems/0/statement.txt"
+    },
+    "bits/stdc++.h": {
+      "file": "bits/stdc++.h"
+    }
+  },
+  "statement": [
+    "statement.txt"
+  ],
+  "training": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    25,
+    26,
+    27,
+    28,
+    29,
+    30,
+    31,
+    32,
+    33,
+    34,
+    35,
+    36,
+    37,
+    38,
+    39,
+    40,
+    41,
+    42,
+    43,
+    44,
+    45,
+    46,
+    47,
+    48,
+    49,
+    50,
+    51,
+    52,
+    53,
+    54,
+    55,
+    56,
+    57,
+    58,
+    59,
+    60,
+    61,
+    62,
+    63,
+    64,
+    65,
+    66,
+    67,
+    68,
+    69,
+    70
+  ],
+  "evaluator": {
+    "entry": [
+      "${PYTHON}",
+      "driver.py",
+      "--problem",
+      "${FRONTIERCS}/algorithmic/problems/0",
+      "--data",
+      "cb666590e0422a6b8ba6b07ac52c87c9f7f33e64b82981823997ed2a838da0c5",
+      "--tools",
+      "/Library/Developer/CommandLineTools",
+      "--measure",
+      "density",
+      "--jobs",
+      "4"
+    ],
+    "files": {
+      "driver.py": "driver.py",
+      "bits/stdc++.h": "bits/stdc++.h",
+      "chk.cc": "${FRONTIERCS}/algorithmic/problems/0/chk.cc",
+      "testlib.h": "${FRONTIERCS}/algorithmic/judge/include/testlib.h"
+    },
+    "toolchain": [
+      "/Library/Developer/CommandLineTools"
+    ],
+    "check": [
+      "/Library/Developer/CommandLineTools/usr/bin/clang++",
+      "-isysroot",
+      "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk",
+      "-x",
+      "c++",
+      "/dev/null",
+      "-shared",
+      "-o",
+      "check.out"
+    ],
+    "limits": {
+      "time": 4,
+      "cpu": 2,
+      "memory": 268435456
+    }
+  }
+}

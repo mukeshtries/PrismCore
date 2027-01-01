@@ -6,13 +6,19 @@
 |---|---|
 | `cli` | Argument parsing, task loading and provider selection |
 | `config` | Validated configuration, profiles and exchange milestones |
-| `orchestration.search` | Pure search policy: direction tree, exchange schedule, decisions and parent selection |
+| `orchestration.search` | Pure search policy: direction tree, exchange schedule, decisions, the two exchange rules and parent selection |
+| `orchestration.fork_flush` | The schedule of Fork-and-Flush, the paper's multi-agent control |
 | `orchestration.planning` | Call and cost estimates for `preview` |
 | `workers.protocol` | Structural validation of directions and decisions, and output schemas |
 | `workers.worker` | Builds each request: prompt and workspace files for directions, workers and receivers |
 | `providers.base` | The `Request` and `Reply` contract, writing a workspace and collecting the artifact |
 | `providers.scripted` | Deterministic offline provider that edits the artifact file in a workspace |
+| `providers.cli` | What the agent CLI adapters share: one try per call, as one process tree |
 | `providers.codex` | Codex CLI adapter: tool-free direction calls, agent calls under a permission profile, preflight |
+| `providers.claude` | Claude Code adapter: the same calls under its own sandbox, preflight |
+| `providers.cursor` | Cursor CLI adapter: the same calls under its own sandbox and a subscription login, preflight |
+| `providers.messages` | Local stand-in for the Claude API. The preflight of `providers.claude` and the tests use it |
+| `providers.connect` | Local stand-in for Cursor's agent service. The preflight of `providers.cursor` and the tests use it |
 | `evaluation.task` | Task definition, task files and the demo task |
 | `evaluation.scoring` | Results, structural result validation and the built-in scorer |
 | `evaluation.evaluator` | Evaluation service with caching, its own concurrency limit, core pinning and its own journal |
@@ -43,7 +49,7 @@ Search policy does not depend on providers, evaluation or storage. Providers rec
 1. `Run` writes a manifest with the configuration, task and identity digests.
 2. Tool-free direction calls assign one fixed direction to each track. The initial artifact is scored once.
 3. The engine admits work against the shared budget. For each worker round `State` builds a request: a prompt and the files of a private workspace. The provider writes the files into a fresh directory, the agent edits the artifact file in place, and the provider reads that file back. The evaluator scores it on its own pool.
-4. When a milestone is crossed, the current bests are frozen and offered to other tracks. Each receiver is an agent whose workspace holds its track's best and one folder per offer. Receivers decide before their next round.
+4. When a milestone is crossed, the current bests are frozen and offered to other tracks. Each receiver is an agent whose workspace holds its track's best and one folder per offer. Receivers decide before their next round. With an exchange rule there is no receiver: `State` applies the rule when the track starts its next round.
 5. Results are committed as they complete, so one slow track does not delay the others.
 6. A call that fails for infrastructure reasons is held and retried. The run stops on an exhausted budget, completed rounds when a round count is set, a pause or an error, but only pauses while a call is held. Unless paused, the winner is scored on held-out instances when the task provides them, otherwise on the training instances.
 

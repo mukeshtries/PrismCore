@@ -21,7 +21,6 @@ from prismtrace.storage import Store
 from ..config import Config
 from ..evaluation.evaluator import Evaluator, dedicated, journal
 from ..evaluation.scoring import Scorer
-from ..evaluation.task import IDEAS
 from ..orchestration.planning import preview
 from ..providers.base import HELD, Reply, fault_of, unstarted
 from ..providers.scripted import Scripted
@@ -38,12 +37,16 @@ METHODS = {
     "serialization": "prismtrace:serialization.py",
     "storage": "prismtrace:storage.py",
     "search": "orchestration/search.py",
+    "fork_flush": "orchestration/fork_flush.py",
     "planning": "orchestration/planning.py",
     "protocol": "workers/protocol.py",
     "worker": "workers/worker.py",
     "provider": "providers/base.py",
     "scripted": "providers/scripted.py",
+    "cli": "providers/cli.py",
     "codex": "providers/codex.py",
+    "claude": "providers/claude.py",
+    "cursor": "providers/cursor.py",
     "task": "evaluation/task.py",
     "scoring": "evaluation/scoring.py",
     "evaluator": "evaluation/evaluator.py",
@@ -199,7 +202,7 @@ class Run:
         resume=False,
         approve=None,
     ):
-        if config.depth:
+        if config.depth and config.directions:
             task.check_statement()
         self.store = Store(path, create=not resume)
         self.cfg, self.task = config, task
@@ -327,7 +330,7 @@ class Run:
             if request.role == "worker":
                 labels = {"call": root.name, "try": number, "track": request.actor, "round": request.round}
                 files = dict(request.files)
-                with self.tracer.watch(root / "work", files, request.artifact, IDEAS, labels):
+                with self.tracer.watch(root / "work", files, request.artifact, labels):
                     result = self.state.worker.generate(self.provider, request, cancel, root)
             else:
                 result = self.provider.call(request, cancel, root)

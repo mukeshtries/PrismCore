@@ -7,11 +7,13 @@ from pathlib import Path
 from prismtrace.serialization import encode, parse
 from prismtrace.storage import Store
 
-from .config import Config
+from .config import EXCHANGES, HARNESSES, PROFILES, Config
 from .evaluation.external import External
 from .evaluation.task import demo, load
 from .orchestration.planning import preview
+from .providers.claude import Claude
 from .providers.codex import Codex
+from .providers.cursor import Cursor
 from .providers.scripted import Scripted
 from .runtime.engine import Run, audit, fork, pause, replay
 
@@ -38,18 +40,25 @@ def parser():
         if name in ("run", "resume"):
             cmd.add_argument("--task", type=Path, help="JSON task, with its evaluator if it has one")
         if name in ("run", "preview"):
-            cmd.add_argument("--profile", choices=["offline", "reference", "solo"])
+            cmd.add_argument("--profile", choices=list(PROFILES))
             for key in ("k", "depth", "seed"):
                 cmd.add_argument("--" + key, type=int)
+            cmd.add_argument(
+                "--no-directions", action="store_false", dest="directions", help="leave out the directions"
+            )
+            cmd.add_argument("--harness", choices=HARNESSES, help="the agent CLI of a live run")
             cmd.add_argument("--config", type=Path, help="JSON configuration defaults")
         if name in ("run", "preview", "resume"):
-            cmd.add_argument("--live", action="store_true", help="opt in to Codex CLI calls")
+            cmd.add_argument("--live", action="store_true", help="opt in to live calls of the agent CLI")
             cmd.add_argument("--model")
             cmd.add_argument("--effort", choices=["low", "medium", "high", "xhigh"])
         if name == "resume":
             cmd.add_argument("--approve", help="record explicit approval for identity changes")
         if name in ("run", "preview", "fork", "resume"):
             cmd.add_argument("--schedule", choices=["tokens", "rounds", "off"])
+            cmd.add_argument(
+                "--exchange", choices=EXCHANGES, help="who decides on offers: orchestrators or a rule"
+            )
             cmd.add_argument("--levels", type=parse, help="JSON mapping from level to milestones")
             for key in ("parallel", "evaluation_parallel", "call_failures"):
                 cmd.add_argument("--" + key.replace("_", "-"), type=int)
@@ -95,7 +104,8 @@ def backend(config, task):
     if not config.live:
         return Scripted(config.seed)
     # The toolchain an agent may read, and the command that proves it runs, come from the task.
-    return Codex(
+    harness = {"codex": Codex, "claude": Claude, "cursor": Cursor}[config.harness]
+    return harness(
         config.model, config.effort, toolchain=task.toolchain, check=(task.evaluator or {}).get("check")
     )
 

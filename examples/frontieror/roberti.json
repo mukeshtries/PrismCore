@@ -1,0 +1,67 @@
+{
+  "public": "Write solution.py, a Python program that solves the problem in problem_description.txt. It is run as `python solution.py --instance_path FILE --solution_path FILE --time_limit 40`. It reads the instance, in the format of instance_schema.json, and writes its solution in the format of solution_schema.json. objective_value must be the true cost of the solution. tiny_instance.json is a small example. The program is scored on five hidden large instances. NumPy is the only package. LP and MIP solvers are not allowed: a program that imports a solver package is not run and scores 0. Each instance has 40 seconds, on one processor core with 2 GiB of memory. Starting Python counts. A program still running after 40 seconds is stopped, and only a complete solution file that it has already written counts. An instance scores 1 minus the relative gap to a reference solution from a one-hour run of a commercial solver, and at least 0. A solution within 1% of the reference also earns up to 1 more for speed: 1 minus the running time divided by the time of the reference run. An infeasible solution scores 0. The task score is the mean over the five instances. Higher is better. Run your program with `${FRONTIEROR_PYTHON}/bin/python`. Only solution.py is scored.",
+  "metric": "max",
+  "artifact": "solution.py",
+  "initial": {
+    "file": "initial/roberti.py"
+  },
+  "support": {
+    "problem_description.txt": {
+      "file": "${FRONTIEROR_DATA}/tasks/roberti2015/problem_description.txt"
+    },
+    "instance_schema.json": {
+      "file": "${FRONTIEROR_DATA}/tasks/roberti2015/instance_schema.json"
+    },
+    "solution_schema.json": {
+      "file": "${FRONTIEROR_DATA}/tasks/roberti2015/solution_schema.json"
+    },
+    "tiny_instance.json": {
+      "file": "${FRONTIEROR_DATA}/tasks/roberti2015/instance/tiny_instance.json"
+    }
+  },
+  "statement": [
+    "problem_description.txt"
+  ],
+  "training": [
+    "large_1",
+    "large_2",
+    "large_3",
+    "large_4",
+    "large_5"
+  ],
+  "repeats": 5,
+  "evaluator": {
+    "entry": [
+      "${PYTHON}",
+      "driver.py",
+      "--task",
+      "roberti2015",
+      "--python",
+      "${FRONTIEROR_PYTHON}/bin/python"
+    ],
+    "files": {
+      "driver.py": "driver.py",
+      "feasibility_check.py": "${FRONTIEROR_DATA}/tasks/roberti2015/feasibility_check.py",
+      "references.csv.gz": "${FRONTIEROR_DATA}/metadata/gurobi_references.csv.gz",
+      "instances/large_1.json": "${FRONTIEROR_DATA}/tasks/roberti2015/instance/large_instance_1.json",
+      "instances/large_2.json": "${FRONTIEROR_DATA}/tasks/roberti2015/instance/large_instance_2.json",
+      "instances/large_3.json": "${FRONTIEROR_DATA}/tasks/roberti2015/instance/large_instance_3.json",
+      "instances/large_4.json": "${FRONTIEROR_DATA}/tasks/roberti2015/instance/large_instance_4.json",
+      "instances/large_5.json": "${FRONTIEROR_DATA}/tasks/roberti2015/instance/large_instance_5.json"
+    },
+    "toolchain": [
+      "${FRONTIEROR_PYTHON}",
+      "${PYTHON_PREFIX}"
+    ],
+    "check": [
+      "${FRONTIEROR_PYTHON}/bin/python",
+      "-c",
+      "import numpy; print(numpy.__version__)"
+    ],
+    "limits": {
+      "time": 40,
+      "cpu": 40,
+      "memory": 2147483648
+    }
+  }
+}

@@ -8,7 +8,8 @@ from prismtrace.serialization import digest
 from ..config import Config
 from ..evaluation.evaluator import evaluation_key
 from ..evaluation.task import Task
-from ..orchestration.search import Candidate, Schedule, Track, Tree, better, decide
+from ..orchestration.fork_flush import ForkFlush
+from ..orchestration.search import Candidate, Schedule, Track, Tree, better, decide, rule
 from ..providers.base import HELD, Reply, fault_of
 from ..workers.protocol import directions, text
 from ..workers.worker import Context, Worker
@@ -45,7 +46,11 @@ class State:
         self.metric = self.task.metric
         self.cfg = Config(**header["config"])
         self.tree = Tree(self.cfg)
-        self.schedule = Schedule(self.tree, self.metric)
+        self.schedule = (
+            ForkFlush(self.cfg.tokens, self.metric)
+            if self.cfg.method == "fork-flush"
+            else Schedule(self.tree, self.metric)
+        )
         self.worker = worker or Worker(Context(self.task))
         self.directions = {}
         self.tracks = {}
@@ -108,7 +113,7 @@ class State:
                     self.tracks[name].queue.append((time, batch))
                 snapshot[name] = {slot: c.id for slot, c in batch.items()}
             self.events.append(time)
-            triggered.append(dict(time=time, batches=snapshot))
+            triggered.append(dict(event, batches=snapshot))
         return triggered
 
     def next_node(self):
@@ -129,33 +134,56 @@ class State:
             return []
         ready = []
         for t in sorted(self.tracks.values(), key=lambda t: (t.round, t.name)):
-            if not t.busy and t.round < self.cfg.rounds:
+            if not t.busy and t.round < self.cfg.rounds and self.schedule.runs(t):
                 if (
                     self.cfg.schedule == "rounds"
                     and t.round - self.schedule.offset in self.schedule.times
                     and t.round - self.schedule.offset not in self.schedule.consumed
                 ):
                     continue
-                role = "receiver" if t.queue and not t.served and t.pair is None else "worker"
+                receives = self.cfg.exchange == "orchestrator" and self.waits(t)
+                role = "receiver" if receives else "worker"
                 ready.append((role, t.name))
         return ready
+
+    @staticmethod
+    def waits(track):
+        """Whether a batch of offers is due. A track takes at most one before each round."""
+        return bool(track.queue) and not track.served and track.pair is None
+
+    def take(self, track):
+        time, batch = track.queue.pop(0)
+        track.served = True
+        self.offer_slots += len(batch)
+        return time, batch
+
+    def decided(self, track, round, time, status, rows, reason=None):
+        self.adoptions += sum(row["action"] == "adopt" for row in rows)
+        self.decisions.append(
+            dict(track=track.name, round=round, time=time, status=status, reason=reason, actions=rows)
+        )
 
     def start(self, call, role, actor, began=0):
         if (role, actor) not in self.ready() or not self.budget.admit(call):
             raise ValueError("invalid assignment admission")
         context = self.worker.context
-        parent = ref = batch = node = time = None
+        parent = ref = batch = node = time = exchange = None
         if role in ("root", "group"):
             node = self.next_node()
             request = context.split(role, actor, self.cfg.k, self.directions[node] if node else None)
         else:
             t = self.tracks[actor]
             if role == "receiver":
-                time, batch = t.queue.pop(0)
+                time, batch = self.take(t)
                 request = context.receiver(t, batch, self.metric)
-                t.served = True
-                self.offer_slots += len(batch)
             else:
+                if self.cfg.exchange != "orchestrator" and self.waits(t):
+                    # A rule needs no model call, so it is applied as the round starts.
+                    due, offers = self.take(t)
+                    response = rule(self.cfg.exchange, t, offers, self.metric)
+                    status = decide(t, offers, response, self.metric)
+                    self.decided(t, t.round + 1, due, status, response["decisions"])
+                    exchange = dict(milestone=due, status=status, **response)
                 request, parent, ref, _ = self.worker.assignment(t)
             t.busy = True
         self.active[call] = (request, parent, ref, batch, node, time)
@@ -173,6 +201,7 @@ class State:
             reference=ref and ref.id,
             began=began,
             milestone=time,
+            exchange=exchange,
             reservation=self.cfg.reserve,
             evaluations=1 if role == "worker" else 0,
         )
@@ -190,6 +219,8 @@ class State:
             role, reply.turns, reply.duration, key=call, refused=reply.refused, simulated=not self.cfg.live
         )
         self.calls[role] += 1
+        if request.actor in self.tracks:
+            self.tracks[request.actor].spent += charge["tokens"]
         for row in (self.roles[role], self.actors.setdefault(request.actor, tally())):
             row["calls"] += 1
             for key in (
@@ -294,21 +325,12 @@ class State:
                 if failed:
                     raise ValueError(result.error or "the call was refused")
                 effect["status"] = decide(track, batch, result.body, self.metric)
-                self.adoptions += sum(row["action"] == "adopt" for row in result.body["decisions"])
             except ValueError as problem:
                 effect.update(status="provider_error" if failed else "protocol_error", reason=str(problem))
             track.busy = False
             applied = effect["status"] in ("combine", "applied", "redundant")
-            self.decisions.append(
-                dict(
-                    track=actor,
-                    round=request.round,
-                    time=time,
-                    status=effect["status"],
-                    reason=effect.get("reason"),
-                    actions=result.body["decisions"] if applied else [],
-                )
-            )
+            rows = result.body["decisions"] if applied else []
+            self.decided(track, request.round, time, effect["status"], rows, effect.get("reason"))
         else:
             artifact, reason = self.proposal(request, parent, result)
             body = result.body if isinstance(result.body, dict) else {}
@@ -444,7 +466,7 @@ class State:
             self.candidates[c.id] = c
             self.best = c if score is not None else None
             for name, path in self.tree.paths.items():
-                direction = self.directions[path] if path else {}
+                direction = self.directions.get(path, {})
                 self.tracks[name] = Track(name, direction, c)
             effect["triggered"] = self.cross()
         else:
@@ -516,7 +538,9 @@ class State:
         cfg = Config(**config)
         old = self.cfg.record()
         diff = {k for k, v in cfg.record().items() if old[k] != v}
-        if diff & {"k", "depth", "seed", "live", "profile_name"}:
+        if fork and self.cfg.method == "fork-flush":
+            raise ValueError("a fork-flush run schedules its own forks and cannot be forked")
+        if diff & {"k", "depth", "seed", "live", "profile_name", "method", "directions", "harness"}:
             raise ValueError("incompatible search identity")
         if provider is not None and provider != self.provider:
             diff.add("provider")
