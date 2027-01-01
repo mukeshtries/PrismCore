@@ -37,6 +37,7 @@ METHODS = {
     "serialization": "prismtrace:serialization.py",
     "storage": "prismtrace:storage.py",
     "search": "orchestration/search.py",
+    "adaptive": "orchestration/adaptive.py",
     "fork_flush": "orchestration/fork_flush.py",
     "planning": "orchestration/planning.py",
     "protocol": "workers/protocol.py",
@@ -405,7 +406,12 @@ class Run:
         s = self.state
         if self.paused or s.error or s.budget.stop:
             return
-        if not s.tracks and s.next_node() is None and not self.jobs:
+        if (
+            not s.tracks
+            and (not s.cfg.recon or s.analysis is not None)
+            and s.next_node() is None
+            and not self.jobs
+        ):
             self.submit("initial", self.task.initial)
             return
         resting = {key for op, key in self.jobs.values() if op == "rest"}

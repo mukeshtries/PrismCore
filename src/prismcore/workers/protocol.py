@@ -55,6 +55,36 @@ def validate_decisions(data, batch):
     return actions
 
 
+def validate_recon(data):
+    if not isinstance(data, dict):
+        raise ValueError("recon output must be an object")
+    fields = ("bottlenecks", "opportunities", "brief")
+    if set(data) != set(fields):
+        raise ValueError("recon output must contain bottlenecks, opportunities and brief")
+    cleaned = {}
+    for name in fields:
+        value = data.get(name)
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"recon field {name} is empty")
+        cleaned[name] = value.strip()
+    return cleaned
+
+
+def validate_redirect(data, frontier):
+    if not isinstance(data, dict):
+        raise ValueError("redirect output must be an object")
+    if set(data) != {"diagnosis", "direction", "seed"}:
+        raise ValueError("redirect output must contain diagnosis, direction and seed")
+    diagnosis = text(data.get("diagnosis"))
+    if not diagnosis:
+        raise ValueError("redirect diagnosis is empty")
+    (direction,) = directions({"directions": [data.get("direction")]}, 1)
+    seed = data.get("seed")
+    if not isinstance(seed, str) or (seed != "self" and seed not in frontier):
+        raise ValueError(f"unknown redirect seed {seed!r}")
+    return dict(diagnosis=diagnosis, direction=direction, seed=seed)
+
+
 def schema(role):
     def obj(**props):
         return {"type": "object", "properties": props, "required": list(props), "additionalProperties": False}
@@ -63,8 +93,13 @@ def schema(role):
         return {"type": "array", "items": items}
 
     string = {"type": "string"}
+    direction = obj(representation=string, construction=string, improvement=string)
     if role in ("root", "group"):
-        return obj(directions=array(obj(representation=string, construction=string, improvement=string)))
+        return obj(directions=array(direction))
+    if role == "recon":
+        return obj(bottlenecks=string, opportunities=string, brief=string)
+    if role == "redirect":
+        return obj(diagnosis=string, direction=direction, seed=string)
     if role == "receiver":
         return obj(
             decisions=array(

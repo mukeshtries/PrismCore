@@ -323,6 +323,164 @@ class Stages(Case):
             text = Store(self.path).get(shown[row["call"]]["best/record.json"])
             self.assertEqual(json.loads(text)["id"], row["own"])
 
+    def test_diagnostics_retention_receivers_and_summary(self):
+        class DetailedScorer:
+            identity = "detailed"
+
+            def score(self, artifact, instances):
+                first = artifact.splitlines()[0]
+                if first == "CRASH":
+                    row = dict(
+                        status="crash",
+                        score=200,
+                        feedback=dict(checks_passed=0, detail="scratchpad overflow at address 1536"),
+                    )
+                    return Result("crash", 200, [row])
+                value = int(first)
+                return Result("ok", value, [dict(status="ok", score=value, feedback=dict(cycles=value))])
+
+        def script(req, work, cancel):
+            if req.role == "receiver":
+                slot = "2" if req.actor == "1" else "1"
+                ans = reply(decisions({slot: "combine"}, "merge mechanisms"), 25)
+                ans.workspace = str(work)
+                if req.actor == "1":
+                    ans.events = [dict(type="read", path=f"offers/{slot}/kernel.py", failed=False)]
+                else:
+                    ans.events = [dict(type="read", path=f"offers/{slot}/record.json", failed=False)]
+                return ans
+            if req.role != "worker":
+                return None
+            turn = req.actor, req.round
+            if turn == ("1", 1):
+                code = "\n".join(
+                    [
+                        "90",
+                        "# comment line that is definitely longer than sixteen chars",
+                        "import math_module_extra_long_name",
+                        "short_line",
+                        "track_one_unique_mechanism_alpha = 1",
+                        "track_one_unique_mechanism_beta = 2",
+                        "track_one_unique_mechanism_gamma = 3",
+                    ]
+                )
+                ans = edit(req, work, code + "\n")
+                ans.events = [
+                    dict(
+                        type="command_execution",
+                        command="python check.py",
+                        exit_code=1,
+                        output="line1\nAssertionError: wrong output at idx 7",
+                    ),
+                    dict(type="file_change", changes=[]),
+                ]
+                return ans
+            if turn == ("2", 1):
+                code = "\n".join(
+                    [
+                        "80",
+                        "track_two_unique_mechanism_one = 10",
+                        "track_two_unique_mechanism_two = 20",
+                        "track_two_unique_mechanism_three = 30",
+                    ]
+                )
+                return edit(req, work, code + "\n")
+            if turn == ("1", 2):
+                # Combine round: parent is 2:1 (score 80), reference is 1:1 (score 90). Keep all 3 ref lines.
+                code = "\n".join(
+                    [
+                        "70",
+                        "track_two_unique_mechanism_one = 10",
+                        "track_one_unique_mechanism_alpha = 1",
+                        "track_one_unique_mechanism_beta = 2",
+                        "track_one_unique_mechanism_gamma = 3",
+                    ]
+                )
+                return edit(req, work, code + "\n")
+            if turn == ("2", 2):
+                # Combine round: keep only 1 ref line -> retained_material should be False.
+                code = "\n".join(
+                    [
+                        "85",
+                        "track_two_unique_mechanism_one = 10",
+                        "track_one_unique_mechanism_alpha = 1",
+                    ]
+                )
+                return edit(req, work, code + "\n")
+            if turn == ("1", 3):
+                return edit(req, work, "CRASH\n")
+            return edit(req, work, (work / req.artifact).read_text())
+
+        job = Task("Lower it.", "100\nbase_line_kept_in_all_versions = 0\n", "min", [0], artifact="kernel.py")
+        cfg = offline(k=2, depth=1, rounds=3, schedule="rounds", levels={1: [1]})
+        report = Run(self.path, cfg, job, Scripted(script=script), scorer=DetailedScorer()).execute()
+        self.assertEqual(report, audit(self.path))
+        self.files = load(self.path)
+
+        # Outcome taxonomy and failure detail from evaluator feedback.
+        outcomes = {
+            row["id"]: (row["outcome"], row["failure_detail"])
+            for row in self.files["worker_rounds"]["records"]
+        }
+        self.assertEqual(outcomes["1:1"], ("improved_run", None))
+        self.assertEqual(outcomes["2:1"], ("improved_run", None))
+        self.assertEqual(outcomes["1:2"], ("improved_run", None))
+        self.assertEqual(outcomes["2:2"], ("regressed", None))
+        self.assertEqual(outcomes["1:3"], ("crash", "scratchpad overflow at address 1536"))
+        self.assertEqual(outcomes["2:3"], ("no_edit", None))
+
+        # Worker behaviour captures failed command tail and file_edits.
+        first = self.files["worker_behaviour"]["records"][0]
+        self.assertEqual((first["failed_commands"], first["file_edits"]), (1, 1))
+        self.assertEqual(first["last_failed_command"]["exit_code"], 1)
+        self.assertIn("AssertionError: wrong output at idx 7", first["last_failed_command"]["output_tail"])
+
+        # Combine retention excludes comments, imports and <16-char lines.
+        by_track = {row["track"]: row for row in self.files["exchanges"]["records"]}
+        self.assertEqual(
+            (
+                by_track["1"]["combine_reference_only_lines"],
+                by_track["1"]["combine_retained_lines"],
+                by_track["1"]["combine_retained_material"],
+                by_track["1"]["next_improved_run"],
+            ),
+            (3, 3, True, True),
+        )
+        self.assertEqual(
+            (
+                by_track["2"]["combine_reference_only_lines"],
+                by_track["2"]["combine_retained_lines"],
+                by_track["2"]["combine_retained_material"],
+                by_track["2"]["next_improved_run"],
+            ),
+            (3, 1, False, False),
+        )
+
+        # Receiver behaviour distinguishes artifact inspection from record-only skimming.
+        receivers = {row["track"]: row for row in self.files["exchanges"]["receivers"]}
+        self.assertEqual((receivers["1"]["inspected_code"], receivers["2"]["inspected_code"]), (True, False))
+
+        # Summary API and CLI (text and --json).
+        summary = stages.summarize(self.path)
+        self.assertEqual(summary["overview"]["initial_score"], 100)
+        self.assertEqual(summary["overview"]["best_score"], 70)
+        self.assertEqual(summary["exchanges"]["combines"]["total"], 2)
+        self.assertEqual(summary["exchanges"]["combines"]["retained_material"], 1)
+        self.assertEqual(summary["exchanges"]["receivers"]["inspected_code"], 1)
+        self.assertEqual(summary["exchanges"]["receivers"]["inspected_rate"], 0.5)
+        self.assertEqual(len(summary["recent_failures"]), 1)
+        self.assertEqual(summary["recent_failures"][0]["status"], "crash")
+
+        text_out, json_out = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(text_out):
+            prismtrace(["summary", str(self.path)])
+        with contextlib.redirect_stdout(json_out):
+            prismtrace(["summary", str(self.path), "--json"])
+        self.assertIn("Score (min): 100 -> 70", text_out.getvalue())
+        self.assertIn("scratchpad overflow at address 1536", text_out.getvalue())
+        self.assertIn("inspected_code=50%", text_out.getvalue())
+        self.assertEqual(json.loads(json_out.getvalue()), summary)
+
 
 def child(root, mode):
     """The process the kill tests start. It stops for good at the point where it is killed."""

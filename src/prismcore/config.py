@@ -10,13 +10,14 @@ DAY = 86400  # The reference setting caps a run at 24 hours (paper, Appendix D).
 SCRIPTED = dict(reserve=256, max_response=128, grace=1, backoff=0.05, outage=2, call_failures=3)
 # The offline demo is small, and says so here. No other profile has a budget or a round count.
 DEMO = dict(rounds=3, tokens=10_000, evaluations=10_000, ordered=True)
-ORCHESTRATIONS = ("polyphonic", "fork-flush")
+ORCHESTRATIONS = ("polyphonic", "fork-flush", "adaptive")
 # Who decides on an offer: each track's orchestrator, or one of the paper's two rules without one.
 EXCHANGES = ("orchestrator", "score", "combine")
 HARNESSES = ("codex", "claude", "cursor")
 PROFILES = {
     "reference": dict(wall=DAY),
     "custom": dict(wall=DAY),
+    "adaptive": dict(method="adaptive", recon=True, wall=DAY),
     "solo": dict(k=1, depth=0, schedule="off"),
     "fork-flush": dict(method="fork-flush", k=4, depth=1, directions=False, schedule="off", wall=DAY),
     "offline": DEMO,
@@ -26,6 +27,11 @@ PROFILES = {
 def positive(value, integer=True):
     kinds = (int,) if integer else (int, float)
     return type(value) in kinds and isfinite(value) and value > 0
+
+
+def nonnegative(value, integer=True):
+    kinds = (int,) if integer else (int, float)
+    return type(value) in kinds and isfinite(value) and value >= 0
 
 
 @dataclass(frozen=True)
@@ -43,6 +49,16 @@ class Config:
     exchange: str = "orchestrator"
     schedule: str = "tokens"
     levels: dict = field(default_factory=dict)
+    recon: bool = False
+    explore_weight: float = 1.0
+    reward_decay: float = 0.7
+    speculative_grace: int = 2
+    combine_grace: int = 1
+    speculative_edit_ratio: float = 0.15
+    stall_rounds: int | None = None
+    stall_factor: float = 2.0
+    redirect_cooldown: int | None = None
+    max_redirects: int | None = None
     harness: str = "codex"
     effort: str = "high"
     model: str = "scripted"
@@ -99,8 +115,35 @@ class Config:
             or not self.model.strip()
         ):
             raise ValueError("invalid model or effort")
-        if any(type(x) is not bool for x in (self.hard, self.ordered, self.live, self.directions)):
+        if any(
+            type(x) is not bool for x in (self.hard, self.ordered, self.live, self.directions, self.recon)
+        ):
             raise ValueError("invalid switch")
+        if not nonnegative(self.explore_weight, integer=False):
+            raise ValueError("explore_weight must be a nonnegative number")
+        if not (
+            type(self.reward_decay) in (int, float)
+            and isfinite(self.reward_decay)
+            and 0 <= self.reward_decay < 1
+        ):
+            raise ValueError("reward_decay must be in [0, 1)")
+        for name in ("speculative_grace", "combine_grace"):
+            if not nonnegative(getattr(self, name)):
+                raise ValueError(f"{name} must be a nonnegative integer")
+        if not (
+            type(self.speculative_edit_ratio) in (int, float)
+            and isfinite(self.speculative_edit_ratio)
+            and 0 <= self.speculative_edit_ratio <= 1
+        ):
+            raise ValueError("speculative_edit_ratio must be in [0, 1]")
+        if not positive(self.stall_factor, integer=False):
+            raise ValueError("stall_factor must be a positive number")
+        for name in ("stall_rounds", "redirect_cooldown"):
+            value = getattr(self, name)
+            if value is not None and not positive(value):
+                raise ValueError(f"{name} must be a positive integer or unset")
+        if self.max_redirects is not None and not nonnegative(self.max_redirects):
+            raise ValueError("max_redirects must be a nonnegative integer or unset")
         for name, known in (("method", ORCHESTRATIONS), ("exchange", EXCHANGES), ("harness", HARNESSES)):
             if getattr(self, name) not in known:
                 raise ValueError(f"{name} must be one of {', '.join(known)}")
@@ -109,7 +152,8 @@ class Config:
         if self.profile_name == "reference" and (
             (self.k, self.depth, self.effort) != (3, 2, "high")
             or self.wall > DAY
-            or (self.method, self.directions, self.exchange) != ("polyphonic", True, "orchestrator")
+            or (self.method, self.directions, self.exchange, self.recon)
+            != ("polyphonic", True, "orchestrator", False)
         ):
             raise ValueError(
                 "reference requires K=3 depth=2, high effort, directions, orchestrator decisions and "

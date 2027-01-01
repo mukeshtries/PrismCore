@@ -7,7 +7,7 @@ from pathlib import Path
 from prismtrace.serialization import encode, parse
 from prismtrace.storage import Store
 
-from .config import EXCHANGES, HARNESSES, PROFILES, Config
+from .config import EXCHANGES, HARNESSES, ORCHESTRATIONS, PROFILES, Config
 from .evaluation.external import External
 from .evaluation.task import demo, load
 from .orchestration.planning import preview
@@ -41,10 +41,15 @@ def parser():
             cmd.add_argument("--task", type=Path, help="JSON task, with its evaluator if it has one")
         if name in ("run", "preview"):
             cmd.add_argument("--profile", choices=list(PROFILES))
+            cmd.add_argument("--method", choices=ORCHESTRATIONS)
             for key in ("k", "depth", "seed"):
                 cmd.add_argument("--" + key, type=int)
             cmd.add_argument(
                 "--no-directions", action="store_false", dest="directions", help="leave out the directions"
+            )
+            cmd.add_argument("--recon", action="store_true", dest="recon", help="run pre-search analysis")
+            cmd.add_argument(
+                "--no-recon", action="store_false", dest="recon", help="skip pre-search analysis"
             )
             cmd.add_argument("--harness", choices=HARNESSES, help="the agent CLI of a live run")
             cmd.add_argument("--config", type=Path, help="JSON configuration defaults")
@@ -65,8 +70,23 @@ def parser():
             for key in ("call_timeout", "grace", "backoff", "outage"):
                 cmd.add_argument("--" + key.replace("_", "-"), type=float, help="seconds")
         if name in ("run", "preview", "fork"):
-            for key in ("rounds", "tokens", "wall", "evaluations", "reserve", "max_response", "min_samples"):
+            for key in (
+                "rounds",
+                "tokens",
+                "wall",
+                "evaluations",
+                "reserve",
+                "max_response",
+                "min_samples",
+                "speculative_grace",
+                "combine_grace",
+                "stall_rounds",
+                "redirect_cooldown",
+                "max_redirects",
+            ):
                 cmd.add_argument("--" + key.replace("_", "-"), type=int)
+            for key in ("explore_weight", "reward_decay", "speculative_edit_ratio", "stall_factor"):
+                cmd.add_argument("--" + key.replace("_", "-"), type=float)
             cmd.add_argument(
                 "--prices", type=parse, help="JSON per-token input, cached_input and output prices"
             )

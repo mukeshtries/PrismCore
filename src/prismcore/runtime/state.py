@@ -8,10 +8,11 @@ from prismtrace.serialization import digest
 from ..config import Config
 from ..evaluation.evaluator import evaluation_key
 from ..evaluation.task import Task
+from ..orchestration.adaptive import AdaptivePolicy
 from ..orchestration.fork_flush import ForkFlush
 from ..orchestration.search import Candidate, Schedule, Track, Tree, better, decide, rule
 from ..providers.base import HELD, Reply, fault_of
-from ..workers.protocol import directions, text
+from ..workers.protocol import directions, text, validate_recon, validate_redirect
 from ..workers.worker import Context, Worker
 from . import access
 from .accounting import Budget
@@ -51,6 +52,9 @@ class State:
             if self.cfg.method == "fork-flush"
             else Schedule(self.tree, self.metric)
         )
+        self.adaptive = AdaptivePolicy(self.cfg, self.metric) if self.cfg.method == "adaptive" else None
+        self.analysis = None
+        self.redirections = []
         self.worker = worker or Worker(Context(self.task))
         self.directions = {}
         self.tracks = {}
@@ -80,8 +84,13 @@ class State:
 
     def reset_accounting(self):
         self.budget = Budget(self.cfg)
-        self.calls = dict.fromkeys(ROLES, 0)
-        self.roles = {r: tally() for r in ROLES}
+        roles = list(ROLES)
+        if self.cfg.recon:
+            roles.append("recon")
+        if self.cfg.method == "adaptive":
+            roles.append("redirect")
+        self.calls = dict.fromkeys(roles, 0)
+        self.roles = {r: tally() for r in roles}
         self.actors = {}
         self.instance_evaluations = self.cache_hits = self.offer_slots = 0
         self.adoptions = 0
@@ -123,6 +132,8 @@ class State:
         if self.budget.stop or self.error:
             return []
         if not self.tracks:
+            if self.cfg.recon and self.analysis is None:
+                return [("recon", "recon")] if not self.active and not self.held else []
             node = self.next_node()
             if node is not None and not self.active and not self.held:
                 return [
@@ -132,8 +143,8 @@ class State:
                     )
                 ]
             return []
-        ready = []
-        for t in sorted(self.tracks.values(), key=lambda t: (t.round, t.name)):
+        eligible = []
+        for t in self.tracks.values():
             if not t.busy and t.round < self.cfg.rounds and self.schedule.runs(t):
                 if (
                     self.cfg.schedule == "rounds"
@@ -141,15 +152,27 @@ class State:
                     and t.round - self.schedule.offset not in self.schedule.consumed
                 ):
                     continue
-                receives = self.cfg.exchange == "orchestrator" and self.waits(t)
-                role = "receiver" if receives else "worker"
-                ready.append((role, t.name))
+                eligible.append(t)
+        ordered = (
+            self.adaptive.order(eligible, self.tracks)
+            if self.adaptive is not None
+            else sorted(eligible, key=lambda t: (t.round, t.name))
+        )
+        ready = []
+        for t in ordered:
+            if self.cfg.exchange == "orchestrator" and self.waits(t):
+                role = "receiver"
+            elif self.adaptive is not None and self.adaptive.should_redirect(t, self.tracks):
+                role = "redirect"
+            else:
+                role = "worker"
+            ready.append((role, t.name))
         return ready
 
-    @staticmethod
-    def waits(track):
+    def waits(self, track):
         """Whether a batch of offers is due. A track takes at most one before each round."""
-        return bool(track.queue) and not track.served and track.pair is None
+        busy_branch = self.adaptive is not None and self.adaptive.in_speculative(track.name)
+        return bool(track.queue) and not track.served and track.pair is None and not busy_branch
 
     def take(self, track):
         time, batch = track.queue.pop(0)
@@ -168,23 +191,41 @@ class State:
             raise ValueError("invalid assignment admission")
         context = self.worker.context
         parent = ref = batch = node = time = exchange = None
-        if role in ("root", "group"):
+        if role == "recon":
+            limits = (self.task.evaluator or {}).get("limits")
+            request = context.recon(limits)
+        elif role in ("root", "group"):
             node = self.next_node()
-            request = context.split(role, actor, self.cfg.k, self.directions[node] if node else None)
+            request = context.split(
+                role, actor, self.cfg.k, self.directions[node] if node else None, analysis=self.analysis
+            )
         else:
             t = self.tracks[actor]
             if role == "receiver":
                 time, batch = self.take(t)
-                request = context.receiver(t, batch, self.metric)
+                request = context.receiver(
+                    t, batch, self.metric, adaptive=self.adaptive is not None, analysis=self.analysis
+                )
+            elif role == "redirect":
+                batch = self.adaptive.frontier(self.tracks, exclude=actor)
+                request = context.redirect(t, batch, self.metric, self.analysis)
             else:
                 if self.cfg.exchange != "orchestrator" and self.waits(t):
                     # A rule needs no model call, so it is applied as the round starts.
                     due, offers = self.take(t)
+                    before_best = t.best.id
                     response = rule(self.cfg.exchange, t, offers, self.metric)
                     status = decide(t, offers, response, self.metric)
+                    if self.adaptive is not None and t.best.id != before_best:
+                        self.adaptive.note_adoption(t, True)
                     self.decided(t, t.round + 1, due, status, response["decisions"])
                     exchange = dict(milestone=due, status=status, **response)
-                request, parent, ref, _ = self.worker.assignment(t)
+                if self.adaptive is not None:
+                    request, parent, ref, _ = self.worker.assignment(
+                        t, adaptive=self.adaptive, candidates=self.candidates, analysis=self.analysis
+                    )
+                else:
+                    request, parent, ref, _ = self.worker.assignment(t)
             t.busy = True
         self.active[call] = (request, parent, ref, batch, node, time)
         # The manifest lets replay rebuild this request and compare every file with what was stored.
@@ -306,7 +347,23 @@ class State:
             # The model answered, whatever the answer was worth.
             self.successes += 1
         failed = result.error or result.refused
-        if role in DIRECTORS and fault not in ("", "output"):
+        if role == "recon" and fault not in ("", "output") and result.export:
+            effect.update(status="provider_error", reason=result.error or fault)
+        elif role == "recon":
+            try:
+                if failed:
+                    raise ValueError(result.error or "the call was refused")
+                parsed = validate_recon(result.body)
+                self.analysis = (
+                    f"## Bottlenecks\n\n{parsed['bottlenecks']}\n\n"
+                    f"## Opportunities\n\n{parsed['opportunities']}\n\n"
+                    f"## Brief\n\n{parsed['brief']}"
+                )
+                effect["analysis"] = self.blob(self.analysis)
+            except ValueError as problem:
+                self.analysis = ""
+                effect.update(status="provider_error" if failed else "protocol_error", reason=str(problem))
+        elif role in DIRECTORS and fault not in ("", "output"):
             # The run ended during this call. That says nothing about the directions.
             effect.update(status="provider_error", reason=result.error or fault)
         elif role in DIRECTORS:
@@ -319,12 +376,43 @@ class State:
             except ValueError as problem:
                 effect.update(status="provider_error" if failed else "protocol_error", reason=str(problem))
                 self.error = self.error or "invalid_direction"
-        elif role == "receiver":
+        elif role == "redirect":
             track = self.tracks[actor]
             try:
                 if failed:
                     raise ValueError(result.error or "the call was refused")
+                picked = validate_redirect(result.body, batch)
+                track.direction = picked["direction"]
+                self.adaptive.mark_redirected(track)
+                seed_id = None
+                if picked["seed"] != "self":
+                    seed_candidate = batch[picked["seed"]]
+                    seed_id = seed_candidate.id
+                    track.record(seed_candidate, self.metric, imported=True)
+                entry = dict(
+                    track=track.name,
+                    round=request.round,
+                    diagnosis=picked["diagnosis"],
+                    direction=picked["direction"],
+                    seed=picked["seed"],
+                    seed_id=seed_id,
+                )
+                self.redirections.append(entry)
+                effect["status"] = "redirected"
+                effect["redirection"] = entry
+            except ValueError as problem:
+                self.adaptive.mark_redirected(track)
+                effect.update(status="provider_error" if failed else "protocol_error", reason=str(problem))
+            track.busy = False
+        elif role == "receiver":
+            track = self.tracks[actor]
+            before_best = track.best.id
+            try:
+                if failed:
+                    raise ValueError(result.error or "the call was refused")
                 effect["status"] = decide(track, batch, result.body, self.metric)
+                if self.adaptive is not None and track.best.id != before_best:
+                    self.adaptive.note_adoption(track, True)
             except ValueError as problem:
                 effect.update(status="provider_error" if failed else "protocol_error", reason=str(problem))
             track.busy = False
@@ -334,19 +422,22 @@ class State:
         else:
             artifact, reason = self.proposal(request, parent, result)
             body = result.body if isinstance(result.body, dict) else {}
+            timed_out = fault == "timeout"
             if reason is None:
                 eid = f"proposal-{call}"
                 notes = text(body.get("summary")), text(body.get("change"))
-                self.pending[eid] = (artifact, request, parent, ref, notes)
+                self.pending[eid] = (artifact, request, parent, ref, notes, timed_out)
                 effect.update(evaluation=eid, artifact=self.blob(artifact))
             else:
                 # The reason becomes the attempt's summary, so the next round's worker reads it.
                 status = "provider_error" if failed else "protocol_error"
                 effect.update(status=status, reason=reason)
-                effect["stop"] = self.record(request, parent, ref, None, None, status, reason, "", [], None)
+                effect["stop"] = self.record(
+                    request, parent, ref, None, None, status, reason, "", [], None, timed_out=timed_out
+                )
         return effect
 
-    def record(self, req, parent, ref, code, score, status, summary, change, feedback, eid):
+    def record(self, req, parent, ref, code, score, status, summary, change, feedback, eid, timed_out=False):
         t = self.tracks[req.actor]
         t.busy = False
         cid = f"{req.actor}:{req.round}"
@@ -366,6 +457,8 @@ class State:
         )
         self.candidates[cid] = candidate
         local = t.record(candidate, self.metric)
+        if self.adaptive is not None:
+            self.adaptive.record_attempt(t, candidate, parent, ref, local, timed_out=timed_out)
         global_gain = better(self.metric, score, self.best.score if self.best else None)
         tie = (
             self.best
@@ -399,7 +492,7 @@ class State:
         if eid in self.evaluations or entry["id"] != eid:
             raise ValueError("repeated evaluation")
         if eid == "initial":
-            if self.tracks or self.next_node() is not None:
+            if self.tracks or self.next_node() is not None or (self.cfg.recon and self.analysis is None):
                 raise ValueError("initial evaluation out of order")
             artifact = self.task.initial
         elif eid.startswith("final-"):
@@ -411,7 +504,7 @@ class State:
                 raise ValueError("invalid final repeat")
             artifact = self.best.artifact
         else:
-            artifact, req, parent, ref, notes = self.pending.pop(eid)
+            artifact, req, parent, ref, notes, timed_out = self.pending.pop(eid)
         final = eid.startswith("final-")
         split = "heldout" if final and self.task.heldout else "training"
         instances = self.task.instances(split)
@@ -482,6 +575,7 @@ class State:
                 *notes,
                 feedback,
                 eid,
+                timed_out=timed_out,
             )
         return effect
 
@@ -540,7 +634,7 @@ class State:
         diff = {k for k, v in cfg.record().items() if old[k] != v}
         if fork and self.cfg.method == "fork-flush":
             raise ValueError("a fork-flush run schedules its own forks and cannot be forked")
-        if diff & {"k", "depth", "seed", "live", "profile_name", "method", "directions", "harness"}:
+        if diff & {"k", "depth", "seed", "live", "profile_name", "method", "directions", "harness", "recon"}:
             raise ValueError("incompatible search identity")
         if provider is not None and provider != self.provider:
             diff.add("provider")
@@ -579,6 +673,10 @@ class State:
             self.runtime = runtime
         self.tree = Tree(cfg)
         self.budget.cfg = cfg
+        if self.adaptive is not None:
+            self.adaptive.cfg = cfg
+            if fork:
+                self.adaptive.reset_for_fork()
         if fork or diff & {"schedule", "levels"}:
             self.schedule = Schedule(self.tree, self.metric)
             self.schedule.offset = min((t.round for t in self.tracks.values()), default=0)
@@ -619,7 +717,7 @@ class State:
             if self.final and None not in self.final and len(self.final) == self.task.repeats
             else None
         )
-        return dict(
+        out = dict(
             stop=self.stop,
             held=self.waiting(),
             live=self.cfg.live,
@@ -649,3 +747,8 @@ class State:
             evaluation=self.header["evaluation"],
             unserved={t.name: [time for time, _ in t.queue] for t in self.tracks.values() if t.queue},
         )
+        if self.cfg.recon:
+            out["analysis"] = self.analysis
+        if self.cfg.method == "adaptive":
+            out["redirections"] = self.redirections
+        return out

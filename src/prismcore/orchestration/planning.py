@@ -21,6 +21,10 @@ def preview(cfg, measured=None):
         if cfg.exchange == "orchestrator"
         else 0,
     )
+    if cfg.recon:
+        calls["recon"] = 1
+    if cfg.method == "adaptive":
+        calls["redirect"] = cfg.max_redirects
     estimates = {}
     costs = {}
     for role, number in calls.items():

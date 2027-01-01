@@ -9,21 +9,42 @@ from importlib.resources import files
 
 from prismtrace.serialization import encode
 
+from ..orchestration.adaptive import unified_diff_text
 from ..orchestration.search import OFFER, OURS, select
 from ..providers.base import Request
 from .protocol import DIRECTION
 
 PROMPTS = files("prismcore") / "prompts"
 TEMPLATES = {
-    name: (PROMPTS / f"{name}.md").read_text() for name in ("split", "receive", "worker", "isolation")
+    name: (PROMPTS / f"{name}.md").read_text()
+    for name in (
+        "split",
+        "receive",
+        "worker",
+        "isolation",
+        "recon",
+        "redirect",
+        "worker_adaptive",
+        "receive_adaptive",
+    )
 }
 FEEDBACK = "context/feedback.json"
 ATTEMPTS = "context/attempts.jsonl"
-TEMPLATE = dict(root="split", group="split", receiver="receive", worker="worker")
+ANALYSIS = "context/analysis.md"
+LIMITS = "context/task_limits.json"
+TEMPLATE = dict(
+    root="split",
+    group="split",
+    receiver="receive",
+    worker="worker",
+    recon="recon",
+    redirect="redirect",
+)
 # The candidate fields each role may read. A new field stays hidden until it is listed here.
 FIELDS = dict(
     worker=("id", "score", "status", "summary", "change", "owner"),
     receiver=("id", "score", "status", "summary", "change", "author", "direction", "slot"),
+    redirect=("id", "score", "status", "summary", "change", "author", "direction", "slot"),
 )
 OWNERS = {OURS: "your track's best candidate", OFFER: "the candidate offered to your track"}
 
@@ -52,7 +73,7 @@ class Context:
     def __init__(self, task):
         self.task = task
 
-    def request(self, role, actor, number, files=None, artifact=None, workspace="", **fields):
+    def request(self, role, actor, number, files=None, artifact=None, workspace="", template=None, **fields):
         """Agents find the task's files in their workspace. Tool-free roles get the statement's inlined."""
         task, agent = self.task, files is not None
         public = task.public
@@ -64,7 +85,7 @@ class Context:
             )
         else:
             public += "".join(inline(name, task.support[name]) for name in task.statement or ())
-        prompt = TEMPLATES[TEMPLATE[role]].format(
+        prompt = TEMPLATES[template or TEMPLATE[role]].format(
             artifact=task.artifact, public_task=public, workspace=workspace, **fields
         )
         if agent:
@@ -76,17 +97,56 @@ class Context:
         """Every attempt of the track, oldest first, one JSON object per line."""
         return "".join(record(role, c) + "\n" for c in track.history)
 
-    def split(self, role, actor, count, direction=None):
+    def recon(self, limits=None):
+        contents = {
+            self.task.artifact: self.task.initial,
+            LIMITS: encode(limits or {}),
+        }
+        return self.request("recon", "recon", 0, contents)
+
+    def split(self, role, actor, count, direction=None, analysis=None):
         parent = f"\n# Parent direction\n\n{describe(direction)}\n" if direction else ""
+        if analysis:
+            parent += f"\n# Task Analysis\n\n{analysis}\n"
         return self.request(role, actor, 0, K=count, parent_direction=parent)
 
-    def receiver(self, track, batch, metric):
+    def redirect(self, track, frontier, metric, analysis=None):
+        role, name = "redirect", self.task.artifact
+        contents = {
+            f"stalled/{name}": track.best.artifact,
+            "stalled/record.json": record(role, track.best),
+            ATTEMPTS: self.attempts(role, track),
+        }
+        workspace = ""
+        if analysis:
+            contents[ANALYSIS] = analysis
+            workspace += f"- `{ANALYSIS}`: technical bottleneck analysis of the task. Read only.\n"
+        for slot, candidate in frontier.items():
+            contents[f"frontier/{slot}/{name}"] = candidate.artifact
+            contents[f"frontier/{slot}/record.json"] = record(role, candidate, slot=slot)
+        slots = ", ".join(frontier) if frontier else 'none (use "self")'
+        return self.request(
+            role,
+            track.name,
+            track.round + 1,
+            contents,
+            workspace=workspace,
+            frontier_slots=slots,
+            metric="lower scores are better" if metric == "min" else "higher scores are better",
+            direction=describe(track.direction),
+        )
+
+    def receiver(self, track, batch, metric, adaptive=False, analysis=None):
         role, name = "receiver", self.task.artifact
         contents = {
             f"best/{name}": track.best.artifact,
             "best/record.json": record(role, track.best),
             ATTEMPTS: self.attempts(role, track),
         }
+        workspace = ""
+        if analysis:
+            contents[ANALYSIS] = analysis
+            workspace += f"- `{ANALYSIS}`: technical bottleneck analysis of the task. Read only.\n"
         for slot, offer in batch.items():
             contents[f"offers/{slot}/{name}"] = offer.artifact
             contents[f"offers/{slot}/record.json"] = record(role, offer, slot=slot)
@@ -95,12 +155,28 @@ class Context:
             track.name,
             track.round + 1,
             contents,
+            workspace=workspace,
+            template="receive_adaptive" if adaptive else None,
             slots=", ".join(batch),
             metric="lower scores are better" if metric == "min" else "higher scores are better",
             direction=describe(track.direction),
         )
 
-    def worker(self, track, parent, reference=None, note=None, owners=None):
+    def worker(
+        self,
+        track,
+        parent,
+        reference=None,
+        note=None,
+        owners=None,
+        *,
+        adaptive=False,
+        analysis=None,
+        last_attempt=None,
+        last_diff=None,
+        branch=None,
+        track_best=None,
+    ):
         role, name = "worker", self.task.artifact
         contents = {
             name: parent.artifact,
@@ -109,13 +185,40 @@ class Context:
             ),
             ATTEMPTS: self.attempts(role, track),
         }
-        workspace = combination = ""
+        workspace = combination = branch_context = ""
+        if adaptive and analysis:
+            contents[ANALYSIS] = analysis
+            workspace += f"- `{ANALYSIS}`: technical bottleneck analysis of the task. Read only.\n"
+        if adaptive and last_attempt is not None and last_attempt.id != parent.id:
+            if last_attempt.artifact:
+                contents[f"context/last_attempt/{name}"] = last_attempt.artifact
+            contents["context/last_attempt/record.json"] = record(role, last_attempt)
+            if last_diff:
+                contents["context/last_attempt/diff.patch"] = last_diff
+            workspace += (
+                f"- `context/last_attempt/`: temporary memory of your immediate previous attempt "
+                f"(`{last_attempt.id}`, score={last_attempt.score}, status={last_attempt.status}). Read only.\n"
+            )
+        if adaptive and branch is not None and track_best is not None:
+            contents[f"context/track_best/{name}"] = track_best.artifact
+            contents["context/track_best/record.json"] = record(role, track_best)
+            workspace += (
+                f"- `context/track_best/{name}` and `context/track_best/record.json`: your track's current "
+                f"best candidate (`{track_best.id}`, score={track_best.score}). Read only.\n"
+            )
+            label = "combination" if branch.kind == "combine" else "speculative rewrite"
+            branch_context = (
+                f"\n# Active Branch\n\nYou are continuing an in-progress {label} (`{parent.id}`, "
+                f"score={parent.score}, status={parent.status}) with {branch.remaining} grace round(s) "
+                f"remaining to beat your track's best (`{track_best.id}`, score={track_best.score}). "
+                f"Finish debugging, stabilizing, or tuning this branch rather than discarding it prematurely.\n"
+            )
         if reference:
             start, other = owners
             contents[f"reference/{name}"] = reference.artifact
             contents["reference/record.json"] = record(role, reference, owner=other)
             contents["reference/note.md"] = note
-            workspace = (
+            workspace += (
                 f"- `reference/{name}`, `reference/record.json` and `reference/note.md`: the other "
                 "candidate of this round's combination, its record, and what to integrate. Read only.\n"
             )
@@ -125,6 +228,7 @@ class Context:
                 f"- `reference/{name}` is {other}, {OWNERS[other]}. Only read it.\n\n"
                 f"Your track's orchestrator wrote what to integrate, using the same names:\n\n{note}\n"
             )
+        extra = dict(branch_context=branch_context) if adaptive else {}
         return self.request(
             role,
             track.name,
@@ -132,8 +236,10 @@ class Context:
             contents,
             name,
             workspace,
+            template="worker_adaptive" if adaptive else None,
             direction=describe(track.direction),
             combination=combination,
+            **extra,
         )
 
 
@@ -143,9 +249,37 @@ class Worker:
     def __init__(self, context):
         self.context = context
 
-    def assignment(self, track):
-        parent, ref, note, owners = select(track)
-        return self.context.worker(track, parent, ref, note, owners), parent, ref, note
+    def assignment(self, track, *, adaptive=None, candidates=None, analysis=None):
+        if adaptive is None:
+            parent, ref, note, owners = select(track)
+            return self.context.worker(track, parent, ref, note, owners), parent, ref, note
+        parent, ref, note, owners, branch = adaptive.select(track)
+        last = adaptive.last_attempt.get(track.name)
+        last_diff = None
+        if (
+            last is not None
+            and last.id != parent.id
+            and last.artifact
+            and candidates
+            and last.parent in candidates
+        ):
+            before = candidates[last.parent].artifact
+            if before:
+                last_diff = unified_diff_text(before, last.artifact, self.context.task.artifact)
+        request = self.context.worker(
+            track,
+            parent,
+            ref,
+            note,
+            owners,
+            adaptive=True,
+            analysis=analysis,
+            last_attempt=last,
+            last_diff=last_diff,
+            branch=branch,
+            track_best=track.best if branch is not None else None,
+        )
+        return request, parent, ref, note
 
     def generate(self, provider, request, cancel, root=None):
         return provider.call(request, cancel, root)

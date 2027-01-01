@@ -50,7 +50,11 @@ class Scripted:
         try:
             work = prepare(request, Path(tmp.name).resolve() / "work" if owned else Path(root) / "work")
             reply = self.script(request, work, cancel) if self.script else None
-            if reply is None and request.role == "receiver":
+            if reply is None and request.role == "recon":
+                reply = Reply(self.recon(work), [dict(input=30, output=30)])
+            elif reply is None and request.role == "redirect":
+                reply = Reply(self.redirect(request, work), [dict(input=20, output=20)])
+            elif reply is None and request.role == "receiver":
                 reply = Reply(self.receive(request.prompt, work), [dict(input=10, output=10)])
             elif reply is None:
                 rng = random.Random(digest([self.seed, request.actor, request.round]))
@@ -81,6 +85,31 @@ class Scripted:
                 )
             )
         return {"directions": rows}
+
+    @staticmethod
+    def recon(work):
+        limits = parse((work / "context/task_limits.json").read_text())
+        return dict(
+            bottlenecks="Baseline exhibits high per-instance residual error across coordinates.",
+            opportunities=f"Explore orthogonal update strategies and compile-time search within limits {limits}.",
+            brief=f"Focus on primary residual bottlenecks and build-time optimization (limits={limits}).",
+        )
+
+    @classmethod
+    def redirect(cls, request, work):
+        frontier_dir = work / "frontier"
+        slots = sorted(p.name for p in frontier_dir.iterdir() if p.is_dir()) if frontier_dir.exists() else []
+        seed = slots[0] if slots else "self"
+        method = FAMILIES[request.round % len(FAMILIES)]
+        return dict(
+            diagnosis="Track plateaued under its previous direction.",
+            direction=dict(
+                representation=f"redirected {request.actor} / {method} r{request.round}",
+                construction=f"Rebuild around {method} from frontier insight",
+                improvement=f"Target remaining residual error with {method}",
+            ),
+            seed=seed,
+        )
 
     @staticmethod
     def code(folder):
