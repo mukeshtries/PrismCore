@@ -20,7 +20,6 @@ from prismcore.providers.codex import Codex
 from prismcore.providers.cursor import Cursor, classify, last_object, lent, parse_stream
 from prismcore.runtime.accounting import Budget
 from prismcore.runtime.engine import Run, audit
-from prismcore.workers.worker import STEP_LIMIT
 from prismtrace.serialization import encode, parse
 from prismtrace.storage import Store
 from tests.support import PREFIX, PYTHON, nested_sandbox, offline
@@ -403,10 +402,10 @@ class RealCursor(Local):
             return connect.shell("echo again")
 
         with connect.serve(respond) as server:
-            cfg = Config.profile("solo", rounds=1, model=MODEL)
+            cfg = Config.profile("solo", rounds=1, model=MODEL, round_steps=12)
             report = Run(self.root / "run", cfg, demo(), self.ready(server)).execute()
         self.assertEqual((report["stop"], report["winner"]["artifact"]), ("rounds", "[5,5,3]"))
-        self.assertEqual(report["winner"]["summary"], f"stopped after {STEP_LIMIT} steps")
+        self.assertEqual(report["winner"]["summary"], "stopped after 12 steps")
         self.assertEqual(report, audit(self.root / "run"))
 
     def test_a_run_through_the_real_cli(self):

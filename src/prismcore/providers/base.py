@@ -15,7 +15,7 @@ class Request:
     files: dict = field(default_factory=dict)  # Relative path -> content of the private workspace.
     artifact: str | None = None  # The file to read back after the call.
     agent: bool = False  # An agent works in the workspace with tools. Otherwise one tool-free call.
-    steps: int | None = None  # How many commands and file edits one try may make. None means no limit.
+    steps: int | None = None  # Commands and file edits one try may make. Set by the run. None: no limit.
 
 
 @dataclass

@@ -18,7 +18,6 @@ from prismcore.providers.base import Request
 from prismcore.providers.claude import ANSWER, FOUND, KEY, TOKEN, TOOLS, Claude, classify, parse_stream
 from prismcore.providers.cli import LoginError
 from prismcore.runtime.engine import Run, audit
-from prismcore.workers.worker import STEP_LIMIT
 from prismtrace.serialization import encode
 from prismtrace.storage import Store
 from tests.support import PREFIX, PYTHON, live, nested_sandbox, offline
@@ -287,10 +286,10 @@ class RealClaude(unittest.TestCase):
             return self.work(payload) if not done else [messages.tool(done + 1, "Bash", command="echo again")]
 
         with messages.serve(respond) as server:
-            cfg = Config.profile("solo", rounds=1, model=MODEL)
+            cfg = Config.profile("solo", rounds=1, model=MODEL, round_steps=12)
             report = Run(self.root / "run", cfg, demo(), self.ready(server)).execute()
         self.assertEqual((report["stop"], report["winner"]["artifact"]), ("rounds", "[5,5,3]\n"))
-        self.assertEqual(report["winner"]["summary"], f"stopped after {STEP_LIMIT} steps")
+        self.assertEqual(report["winner"]["summary"], "stopped after 12 steps")
         self.assertEqual(report, audit(self.root / "run"))
 
     def test_a_dropped_connection_is_retried_in_the_same_workspace(self):

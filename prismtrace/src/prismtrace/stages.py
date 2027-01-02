@@ -329,11 +329,32 @@ class Log:
         if effect.get("evaluation"):
             call["artifact"] = effect["artifact"]
         if effect.get("stop"):
-            self.attempt(call, effect["stop"], None, None, None, reason=effect.get("reason"))
+            artifact, kept = effect.get("artifact"), effect.get("kept")
+            self.attempt(call, effect["stop"], artifact, kept, None, reason=effect.get("reason"))
+
+    def draft(self, args, effect):
+        """A version that was scored while its worker went on. It is no attempt of its own."""
+        self.evaluated(effect, self.calls[args["call"]])
 
     def settle(self, args, effect):
         eid, score = effect["evaluation"], effect["score"]
         call = self.calls[eid.removeprefix("proposal-")] if eid.startswith("proposal-") else None
+        self.evaluated(effect, call)
+        if eid.startswith("final-"):
+            self.finals.append(score)
+        elif call:
+            # The run keeps an earlier version of the round when it scored better than the last one.
+            artifact, kept = effect.get("artifact", call["artifact"]), effect.get("kept", eid)
+            self.attempt(call, effect["stop"], artifact, kept, effect["hit"])
+        else:
+            self.candidates["initial"] = dict(score=score, artifact=self.initial, author="initial")
+            self.seen[self.initial] = "initial"
+            self.best = score
+            self.holds = dict.fromkeys(self.paths, "initial")
+            self.cross(effect["triggered"], None)
+
+    def evaluated(self, effect, call):
+        eid, score = effect["evaluation"], effect["score"]
         rows = self.store.get(effect["feedback"])
         times = self.scoring.get(eid, {})
         track, number = (call["actor"], call["round"]) if call else (None, None)
@@ -359,16 +380,6 @@ class Log:
                 seconds=difference(times.get("scored"), times.get("scoring")),
             )
         )
-        if eid.startswith("final-"):
-            self.finals.append(score)
-        elif call:
-            self.attempt(call, effect["stop"], call["artifact"], eid, effect["hit"])
-        else:
-            self.candidates["initial"] = dict(score=score, artifact=self.initial, author="initial")
-            self.seen[self.initial] = "initial"
-            self.best = score
-            self.holds = dict.fromkeys(self.paths, "initial")
-            self.cross(effect["triggered"], None)
 
     def boundary(self, args, effect):
         self.stop = effect["reason"]

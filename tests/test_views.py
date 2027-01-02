@@ -11,7 +11,7 @@ from prismcore.evaluation.task import Task, load
 from prismcore.orchestration.search import Candidate, Track, decide
 from prismcore.providers.scripted import Scripted
 from prismcore.runtime.engine import Run, audit
-from prismcore.workers.worker import STEP_LIMIT, Context, Worker
+from prismcore.workers.worker import Context, Worker
 from prismtrace.serialization import parse
 from prismtrace.storage import Store
 from tests import EXAMPLES
@@ -185,8 +185,8 @@ class Views(unittest.TestCase):
                 # Only an assigned direction is explained.
                 self.assertEqual("This is your track's approach." in prompt, name != "no direction")
                 self.assertIn("the file may already hold its unfinished edits", prompt)
-                # The real limits are stated. How many ideas, tries and tuning runs to make is not.
-                self.assertIn(f"stopped after {STEP_LIMIT} commands and file edits", prompt)
+                # How long a round lasts is the run's decision, so the prompt says nothing about it.
+                self.assertNotRegex(prompt, r"(?i)keep going|later round, so|stopped after|commands and file")
                 self.assertIn("must be correct under the task's rules", prompt)
                 self.assertNotRegex(
                     prompt, r"(?i)one idea|tune (it|them) once|\b(two|three) tries|once and stop"

@@ -50,7 +50,18 @@ The preview reports planned invocations and the upper bound on exchange batches.
 
 Admission reserves `--reserve` tokens per active call. Partial usage adds `--max-response` tokens. Missing usage, including a turn that counts no input tokens, uses the largest completed call of that role or the reservation. After `--min-samples` samples the estimator caps the estimate at twice the fastest observed role rate times duration, with reported usage as a floor. Missing usage never rejects a reply. A live run must set `--reserve`, `--max-response`, `--backoff`, `--outage` and `--call-failures`. A scripted run uses the scripted provider's own values, 256, 128, 0.05, 2 and 3. Reservations do not advance migration clocks. A transient provider failure is retried with backoff in the same workspace. When no call has succeeded for `--outage` seconds, the run pauses. A usage limit or an authentication failure pauses it at once. A call that fails `--call-failures` times in a row while other calls succeed ends alone, and so does a call the provider rejects, for example for its context length: a worker's edited file is scored or the round is recorded as failed, and a receiver's batch is skipped. A rejected direction call pauses the run. The report's `held` list names every unfinished call and why it is held.
 
-A soft limit prevents new assignments while admitted calls settle. `--hard` interrupts active agents on exhaustion. Whatever an interrupted worker left in its artifact file is still evaluated. An agent call has no time limit of its own. It ends with the run's wall time, or after `--call-timeout` seconds when that is set. A timeout ends only that call. An edited file is scored and the other tracks continue. The evaluator admits each uncached batch atomically against the instance limit. Final repeats use the same evaluation budget. A final score can be null when the budget runs out.
+A soft limit prevents new assignments while admitted calls settle. `--hard` interrupts active agents on exhaustion. Whatever an interrupted worker left in its artifact file is still evaluated. The run also limits each worker round, as described below. A limit ends only that call, and the other tracks continue. The evaluator admits each uncached batch atomically against the instance limit. Final repeats use the same evaluation budget. A final score can be null when the budget runs out.
+
+The run decides how long a worker round lasts. The prompt says nothing about it.
+
+| Option | Live default | Meaning |
+|---|---|---|
+| `--round-steps` | 40 | Commands and file edits in one worker round |
+| `--call-timeout` | 900 | Seconds for one agent call, which includes directions and receivers |
+| `--patience` | off | Seconds a worker may go on without a better version |
+| `--drafts`, `--no-drafts` | on | Score the versions a worker saves during its round, and keep the best |
+
+Scripted runs leave all four off. In a `--config` file, `null` removes a limit. Each draft is an evaluation, so a slow evaluator may need a higher `--evaluation-parallel`. The report counts the drafts that were `scored` and those that were `kept` over the last file.
 
 Results are committed in completion order, so a slow track never delays another. `--parallel` limits concurrent agent calls and defaults to one per track. `--evaluation-parallel` limits concurrent evaluations separately and defaults to 1. Evaluations are pinned to dedicated cores where the operating system has a CPU affinity interface. macOS has none, and the manifest and report then say `not pinned`.
 
@@ -142,7 +153,7 @@ While that command is active, use a second terminal in the same directory.
 prismcore pause runs/long
 ```
 
-Once the first process has exited, resume the same run. The original provider, task and search identity must match. Pass `--task` again for a task with its own evaluator. A live resume requires `--live` again. Provider, runtime, effort or coordination changes at a paused boundary require a recorded reason via `--approve`. A changed environment, evaluator or search method is rejected.
+Ctrl-C in the first terminal asks for the same pause. Once the first process has exited, resume the same run. The original provider, task and search identity must match. Pass `--task` again for a task with its own evaluator. A live resume requires `--live` again. Provider, runtime, effort or coordination changes at a paused boundary require a recorded reason via `--approve`. A changed environment, evaluator or search method is rejected.
 
 ```sh
 prismcore resume runs/long

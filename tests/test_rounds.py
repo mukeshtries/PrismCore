@@ -10,7 +10,6 @@ from pathlib import Path
 
 from prismcore.config import Config
 from prismcore.evaluation.task import demo, load
-from prismcore.orchestration.search import Candidate, Track
 from prismcore.providers.base import Reply
 from prismcore.providers.claude import Claude
 from prismcore.providers.codex import Codex
@@ -18,11 +17,13 @@ from prismcore.providers.cursor import Cursor
 from prismcore.providers.scripted import Scripted
 from prismcore.runtime.engine import METHODS, Run, audit
 from prismcore.workers.outline import outline
-from prismcore.workers.worker import STEP_LIMIT, TUNE, TUNER, TUNING, Context
+from prismcore.workers.worker import TUNE, TUNER, TUNING
 from prismtrace.storage import Store
 from tests import EXAMPLES
 from tests.support import PYTHON, edit, live, stub, workspaces
 from tests.test_workspace import Lines
+
+STEP_LIMIT = 12
 
 # An agent that makes COUNT steps. It then ends its turn, or goes on working when it is past the limit.
 STEPPER = """
@@ -57,7 +58,7 @@ class Steps(Temporary):
     def run_steps(self, count):
         provider = stub(self.root, f"COUNT, LIMIT = {count}, {STEP_LIMIT}\n" + STEPPER)
         path = self.root / f"run-{count}"
-        report = Run(path, live(), demo(), provider).execute()
+        report = Run(path, live(round_steps=STEP_LIMIT), demo(), provider).execute()
         self.assertEqual(report, audit(path))
         (answer,) = [
             Store(path).get(row["args"]["response"]) for op, row in Store(path).read() if op == "reply"
@@ -109,12 +110,19 @@ class Steps(Temporary):
                 self.assertTrue(beyond(two + third))
                 self.assertIsNone(provider.beyond(None))
 
-    def test_only_workers_have_a_limit(self):
-        context = Context(demo())
-        track = Track("1", {}, Candidate("initial", "[0,0,0]", 9, "initial", {}, "", "", []))
-        self.assertEqual(context.worker(track, track.best).steps, STEP_LIMIT)
-        self.assertIsNone(context.receiver(track, {"2": track.best}, "min", {}).steps)
-        self.assertIsNone(context.split("root", "root", 2).steps)
+    def test_the_run_sets_the_limit_and_only_for_workers(self):
+        for limit in (7, None):
+            with self.subTest(limit=limit):
+                seen = set()
+
+                def script(req, work, cancel):
+                    seen.add((req.role, req.steps))
+                    self.assertNotIn(f"{limit} commands", req.prompt)
+
+                cfg = Config.profile("custom", k=2, depth=1, rounds=2, schedule="rounds", round_steps=limit)
+                cfg = replace(cfg, levels={1: [1]})
+                Run(self.root / str(limit), cfg, demo(), Scripted(script=script)).execute()
+                self.assertEqual(seen, {("root", None), ("worker", limit), ("receiver", None)})
 
     def test_the_adaptive_method_continues_a_round_that_was_cut_off(self):
         def script(req, work, cancel):

@@ -39,13 +39,13 @@ An assignment may take several tries. The workspace belongs to the assignment: i
 | auth | The login was refused or is unavailable | Held. The run pauses at once |
 | interrupted | The run stopped the call because it paused, or the run crashed | Held until resume |
 | request | Specific to this request: context length, an invalid request, a refusal or an incomplete response | Ends the assignment |
-| timeout | The call reached `call_timeout` | Ends the assignment |
-| steps | A worker began a step past its limit | Ends the assignment |
+| timeout | The call reached `call_timeout`, or a worker went on for `patience` seconds without a better draft | Ends the assignment |
+| steps | A worker began a step past `round_steps` | Ends the assignment |
 | output | The turn finished, but its final message is missing or unusable | Ends the assignment |
 
 A held assignment does not advance the round, enter the track's history, or consume a pending combination or migration batch.
 
-Ending an assignment depends on its role. A worker's edited artifact is scored. Without an edit, record a failed attempt with the real reason. A receiver batch changes nothing and is logged with the reason. A direction call never ends this way, because no track can run without it: it stays held and the run pauses with the reason. Only unusable output from a direction call stops the run, with `invalid_direction`.
+Ending an assignment depends on its role. A worker's edited artifact is scored, and the best draft of the round replaces it when that scored better. Without an edit or a draft, record a failed attempt with the real reason. A receiver batch changes nothing and is logged with the reason. A direction call never ends this way, because no track can run without it: it stays held and the run pauses with the reason. Only unusable output from a direction call stops the run, with `invalid_direction`.
 
 ### One failing call and a provider outage
 
@@ -55,6 +55,15 @@ Ending an assignment depends on its role. A worker's edited artifact is scored. 
 - After an assignment ends on a rejected request or on the limit, its track waits before its next call, with the same backoff. Such calls cost nothing, so without the wait a track could fail rounds without end. A timeout is charged and does not count toward an outage.
 
 Use one append-only ordered log per run. Store artifacts, prompts, workspace files, replies and feedback by content digest. Each call's start event records its prompt digest and its file manifest as a map from path to blob digest. Each reply records its tool events. Derive state from the log. Projection tables and checkpoints are disposable. Preserve random seeds and decision order.
+
+## Drafts
+
+With `drafts` on, the run reads the artifact file of each working worker about once a second. A text that two looks agree on, that differs from the last one scored and that fits the task's size limit is submitted to the evaluator as `draft-CALL-N`, one at a time per call. Its result is logged as a draft event, and the state remembers the best one of each unfinished round.
+
+- A reply that arrives while a draft of its call is being scored waits for that score, so the log fixes which version was the best.
+- Drafts survive a pause and a crash. Resume takes the scores of accepted drafts from the evaluator's journal.
+- A draft counts as an evaluation. When the evaluation limit is finite, a draft is skipped unless enough is left for every round under way and for the final score.
+- Drafts are committed as they appear, so they cannot be combined with dispatch-order commits. They are off in scripted runs unless requested.
 
 ## Shared accounting
 

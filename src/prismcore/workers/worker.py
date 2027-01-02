@@ -37,9 +37,6 @@ ANALYSIS = "context/analysis.md"
 LIMITS = "context/task_limits.json"
 TUNER, TUNING = "context/tune.py", "context/tune.json"
 TUNE = (files("prismcore") / "workers" / "tune.py").read_text()
-# The provider cuts a worker's round off when it goes on past this many steps. A step is one command or one
-# file edit. This only stops a runaway round: the longest recorded round without a limit took 61.
-STEP_LIMIT = 200
 TEMPLATE = dict(
     root="split",
     group="split",
@@ -99,7 +96,6 @@ class Context:
         files=None,
         artifact=None,
         workspace="",
-        steps=None,
         **fields,
     ):
         """Agents find the task's files in their workspace. Tool-free roles get the statement's inlined."""
@@ -114,11 +110,11 @@ class Context:
         else:
             public += "".join(inline(name, task.support[name]) for name in task.statement or ())
         prompt = TEMPLATES[TEMPLATE[role]].format(
-            artifact=task.artifact, public_task=public, workspace=workspace, steps=STEP_LIMIT, **fields
+            artifact=task.artifact, public_task=public, workspace=workspace, **fields
         )
         if agent:
             prompt += TEMPLATES["isolation"]
-        return Request(role, actor, number, prompt, files or {}, artifact, agent, steps)
+        return Request(role, actor, number, prompt, files or {}, artifact, agent)
 
     def patch(self, candidate, candidates):
         """The exact change that a candidate's round made to the one it started from, if it had a round."""
@@ -305,7 +301,6 @@ class Context:
             contents,
             name,
             workspace,
-            steps=STEP_LIMIT,
             metric=goal(self.task.metric),
             direction=describe(track.direction) + (f"\n\n{ASSIGNED}" if track.direction else ""),
             combination=combination,

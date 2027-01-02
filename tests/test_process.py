@@ -38,7 +38,6 @@ from prismcore.providers.scripted import Scripted
 from prismcore.runtime.accounting import Budget
 from prismcore.runtime.engine import Run, audit
 from prismcore.workers.protocol import schema
-from prismcore.workers.worker import STEP_LIMIT
 from prismtrace.storage import Store
 from tests import EXAMPLES, responses
 from tests.support import PER_INSTANCE, PREFIX, PYTHON, external, nested_sandbox, offline, stub, workspaces
@@ -862,12 +861,12 @@ class RealCli(unittest.TestCase):
             return self.respond(payload) if step < 2 else [responses.shell(step + 1, "echo again")]
 
         with responses.serve(respond) as server:
-            cfg = Config.profile("solo", rounds=1, model=MODEL)
+            cfg = Config.profile("solo", rounds=1, model=MODEL, round_steps=12)
             report = Run(self.root / "run", cfg, demo(), self.provider(server)).execute()
         self.assertEqual((report["stop"], report["winner"]["artifact"]), ("rounds", "[5,5,3]\n"))
-        self.assertEqual(report["winner"]["summary"], f"stopped after {STEP_LIMIT} steps")
+        self.assertEqual(report["winner"]["summary"], "stopped after 12 steps")
         # The stand-in answers at once, so a few more requests fit in before the output is read again.
-        self.assertLess(len(server.requests), 2 * STEP_LIMIT)
+        self.assertLess(len(server.requests), 3 * 12)
         self.assertEqual(report, audit(self.root / "run"))
 
     def test_missing_usage_is_estimated(self):

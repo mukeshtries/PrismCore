@@ -1,6 +1,6 @@
 """The state machine shared by execution and read-only replay."""
 
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from math import isfinite
 
 from prismtrace.serialization import digest
@@ -29,6 +29,22 @@ from .accounting import Budget
 
 ROLES = ("root", "group", "worker", "receiver")
 DIRECTORS = ("root", "group")
+
+
+@dataclass(frozen=True)
+class Draft:
+    """The best version that a worker has saved so far in an unfinished round."""
+
+    artifact: str
+    score: float
+    status: str
+    feedback: list
+    evaluation: str
+
+
+def remark(summary, sentence):
+    """A worker's summary with one sentence of the run's own after it."""
+    return f"{summary.rstrip().removesuffix('.')}. {sentence}" if summary.strip() else sentence
 
 
 def tally():
@@ -70,6 +86,8 @@ class State:
         self.failures = {}
         self.successes = 0
         self.pending = {}
+        # Per unfinished worker call: how many of its versions were scored, which were new, and the best one.
+        self.drafts = {}
         # Per unfinished receiver or redirect call: its track, the families it may move the track to, and
         # the offers that may not become a starting candidate.
         self.claims = {}
@@ -111,6 +129,7 @@ class State:
         self.actors = {}
         self.instance_evaluations = self.cache_hits = self.offer_slots = 0
         self.adoptions = self.repeated_offers = 0
+        self.drafts_scored = self.drafts_kept = 0
         self.eval_ids = set()
         self.unique = set()
         self.segment += 1
@@ -516,6 +535,22 @@ class State:
                 notes = summary, text(body.get("change"))
                 self.pending[eid] = (artifact, request, parent, ref, notes, cut_off)
                 effect.update(evaluation=eid, artifact=self.blob(artifact))
+            elif kept := self.keep(call, None):
+                # Nothing can be scored now, but an earlier version of this round was.
+                effect.update(kept=kept.evaluation, artifact=self.blob(kept.artifact))
+                effect["stop"] = self.record(
+                    request,
+                    parent,
+                    ref,
+                    kept.artifact,
+                    kept.score,
+                    kept.status,
+                    remark(reason, "An earlier version of this round was kept."),
+                    "",
+                    kept.feedback,
+                    kept.evaluation,
+                    cut_off=cut_off,
+                )
             else:
                 # The reason becomes the attempt's summary, so the next round's worker reads it.
                 status = "provider_error" if failed else "protocol_error"
@@ -597,27 +632,40 @@ class State:
             triggered=self.cross(),
         )
 
-    def settle(self, eid, entry):
+    def draft(self, call, entry):
+        """Score a version that a worker saved during its round. Only the best one is remembered."""
+        assignment = self.active.get(call) or self.held.get(call)
+        if assignment is None or assignment[0].role != "worker":
+            raise ValueError("a draft needs an unfinished worker call")
+        row = self.drafts.setdefault(call, dict(count=0, new=set(), best=None))
+        effect, data = self.account(self.next_draft(call), entry, entry["artifact"])
+        row["count"] += 1
+        self.drafts_scored += 1
+        if entry["charge"]:
+            row["new"].add(entry["key"])
+        score, best = data["score"], row["best"]
+        gain = False
+        if better(self.metric, score, best and best.score):
+            row["best"] = Draft(entry["artifact"], score, data["status"], data["feedback"], entry["id"])
+            gain = better(self.metric, score, assignment[1].score)
+        return dict(effect, call=call, artifact=self.blob(entry["artifact"]), gain=gain)
+
+    def next_draft(self, call):
+        return f"draft-{call}-{self.drafts[call]['count'] + 1 if call in self.drafts else 1}"
+
+    def keep(self, call, score):
+        """The best draft of a round that has ended, when it beats the version the round ended with."""
+        best = self.drafts.pop(call, {}).get("best")
+        if best is None or not better(self.metric, best.score, score):
+            return None
+        self.drafts_kept += 1
+        return best
+
+    def account(self, eid, entry, artifact, split="training", repeat=None):
+        """Check one result of the evaluator against what it was asked, and charge it."""
         if eid in self.evaluations or entry["id"] != eid:
             raise ValueError("repeated evaluation")
-        if eid == "initial":
-            if self.tracks or self.next_node() is not None or (self.cfg.recon and self.analysis is None):
-                raise ValueError("initial evaluation out of order")
-            artifact = self.task.initial
-        elif eid.startswith("final-"):
-            if (
-                not self.best
-                or eid != f"final-{self.segment}-{len(self.final)}"
-                or len(self.final) >= self.task.repeats
-            ):
-                raise ValueError("invalid final repeat")
-            artifact = self.best.artifact
-        else:
-            artifact, req, parent, ref, notes, cut_off = self.pending.pop(eid)
-        final = eid.startswith("final-")
-        split = "heldout" if final and self.task.heldout else "training"
         instances = self.task.instances(split)
-        repeat = (self.segment - 1) * self.task.repeats + len(self.final) if final else None
         key = evaluation_key(self.header["evaluator"], split, instances, artifact, repeat)
         if (
             entry["artifact"] != artifact
@@ -636,8 +684,7 @@ class State:
             raise ValueError("evaluation limit exceeded")
         self.cache_hits += int(entry["hit"])
         data = entry["result"]
-        status, score, feedback = data["status"], data["score"], data["feedback"]
-        if status == "tampered":
+        if data["status"] == "tampered":
             self.tampered = True
             self.error = "evaluator"
         if not entry["hit"] and not entry["charge"] and not self.tampered:
@@ -646,10 +693,32 @@ class State:
             evaluation=eid,
             hit=entry["hit"],
             charge=entry["charge"],
-            score=score,
-            status=status,
-            feedback=self.blob(feedback),
+            score=data["score"],
+            status=data["status"],
+            feedback=self.blob(data["feedback"]),
         )
+        return effect, data
+
+    def settle(self, eid, entry):
+        if eid == "initial":
+            if self.tracks or self.next_node() is not None or (self.cfg.recon and self.analysis is None):
+                raise ValueError("initial evaluation out of order")
+            artifact = self.task.initial
+        elif eid.startswith("final-"):
+            if (
+                not self.best
+                or eid != f"final-{self.segment}-{len(self.final)}"
+                or len(self.final) >= self.task.repeats
+            ):
+                raise ValueError("invalid final repeat")
+            artifact = self.best.artifact
+        else:
+            artifact, req, parent, ref, notes, cut_off = self.pending.pop(eid)
+        final = eid.startswith("final-")
+        split = "heldout" if final and self.task.heldout else "training"
+        repeat = (self.segment - 1) * self.task.repeats + len(self.final) if final else None
+        effect, data = self.account(eid, entry, artifact, split, repeat)
+        status, score, feedback = data["status"], data["score"], data["feedback"]
         if final:
             self.final.append(score)
         elif eid == "initial":
@@ -672,8 +741,17 @@ class State:
                 self.tracks[name] = Track(name, direction, c, judged={c.artifact})
             effect["triggered"] = self.cross()
         else:
-            if entry["charge"]:
-                self.unique.add(key)
+            call = eid.removeprefix("proposal-")
+            # A last version that was already scored as a draft of its own round is still a new proposal.
+            if entry["charge"] or entry["key"] in self.drafts.get(call, {}).get("new", ()):
+                self.unique.add(entry["key"])
+            if kept := self.keep(call, score):
+                ended = f"scored {score}" if score is not None else f"failed ({status})"
+                added = f"The last version {ended}. An earlier one of this round scored better and was kept."
+                notes = remark(notes[0], added), notes[1]
+                artifact, score, status = kept.artifact, kept.score, kept.status
+                feedback, eid = kept.feedback, kept.evaluation
+                effect.update(kept=eid, artifact=self.blob(artifact))
             effect["stop"] = self.record(
                 req,
                 parent,
@@ -845,6 +923,7 @@ class State:
             inherited=self.inherited,
             instance_evaluations=self.instance_evaluations,
             cache_hits=self.cache_hits,
+            drafts=dict(scored=self.drafts_scored, kept=self.drafts_kept),
             unique_evaluated_proposals=len(self.unique),
             tokens_per_unique_proposal=self.budget.tokens / len(self.unique) if self.unique else None,
             offer_slots=self.offer_slots,

@@ -1,6 +1,6 @@
 # Search behavior
 
-Follows Polyphonic Agents (arXiv 2612.30761), Sections 4, B and D.1. Where this file and the paper disagree, the paper wins, except for the three departures that are marked as such: the step limit of a worker round, the decisions of a receiving orchestrator, and the adaptive method, which exchanges on progress instead of on a clock.
+Follows Polyphonic Agents (arXiv 2612.30761), Sections 4, B and D.1. Where this file and the paper disagree, the paper wins, except for the three departures that are marked as such: the limits of a worker round and the scoring of its drafts, the decisions of a receiving orchestrator, and the adaptive method, which exchanges on progress instead of on a clock.
 
 ## Directions and tracks
 
@@ -110,7 +110,8 @@ The paper is silent on these. Each takes the simplest option.
 | Combinations file | `context/combined.jsonl`, for a receiver only. One JSON object per earlier combination of its track, oldest first: the integration note, the score of the starting candidate, the score and status of the result, and whether it improved on the start. Empty before the first one. |
 | Feedback file | `context/feedback.json` with the starting candidate's score, status and per-instance feedback. |
 | Integration note | Written to `reference/note.md` and repeated in the prompt, because the paper passes it through the instruction. The receiver is told to call the two candidates OURS and OFFER, and the worker's prompt says which file is which. |
-| Steps of a round | `STEP_LIMIT` in `workers/worker.py`, for workers only. It is a guard against a runaway round, set far above the 61 steps of the longest recorded round that had no limit, and the prompt states it. Each try of a call counts from zero, because each is a fresh agent. The adaptive method may continue an edited round that was cut off, as it does after a timeout. |
+| Length of a round | Set by the configuration and enforced by the run, never by the prompt: `round_steps` for commands and file edits, `call_timeout` for time and `patience` for the time without a better draft. A live run starts from 40 steps and 900 seconds, without `patience`. Each try of a call counts from zero, because each is a fresh agent. The adaptive method may continue an edited round that was cut off. |
+| Result of a round | With `drafts`, which a live run uses, the evaluator also scores the versions that a worker saves during its round. The best version is the result, and the last file wins a tie. A round is one attempt however many drafts it had. Drafts never move a track, a best or a clock before the round ends. The worker is not told their scores. |
 | Tuning script | `context/tune.py`, the same file for every task, with the artifact, the metric and the task's scoring command in `context/tune.json`. It tries combinations of plain values in the candidate on copies of the workspace and keeps the best. It makes no model call, and its scores are the agent's own: only the evaluator's count. |
 | Outline | The worker's prompt lists the length of each code file and the line numbers of its parts. Code makes it from the files alone. |
 | Solo track | No direction. The prompt says so and the task statement stands alone. |

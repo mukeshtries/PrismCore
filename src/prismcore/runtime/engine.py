@@ -9,7 +9,7 @@ import uuid
 from collections import Counter
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from importlib.resources import files
 from pathlib import Path
 
@@ -22,12 +22,14 @@ from ..config import Config
 from ..evaluation.evaluator import Evaluator, dedicated, journal
 from ..evaluation.scoring import Scorer
 from ..orchestration.planning import preview
-from ..providers.base import ANSWERED, HELD, Reply, fault_of, unstarted
+from ..providers.base import ANSWERED, HELD, Reply, fault_of, read_back, unstarted
 from ..providers.scripted import Scripted
 from ..workers.protocol import text
 from ..workers.worker import TEMPLATES
 from .state import State
 
+# Seconds between two looks at the file of a working agent. A version is scored when two looks agree on it.
+LOOK = 1.0
 # Sources whose contents identify the search method. A run replays only against matching digests.
 # A changed "runtime" entry can be approved explicitly when resuming.
 # A path is relative to prismcore unless it names another package before a colon.
@@ -76,13 +78,13 @@ def identity():
 
 
 def transition(state, op, args, results=None):
-    if op == "settle":
+    if op in ("settle", "draft"):
         if results is None or args["eid"] not in results:
             raise ValueError("missing evaluator journal entry")
         entry = results[args["eid"]]
         if digest(entry) != args["entry"]:
             raise ValueError("evaluation ledger mismatch")
-        return state.settle(args["eid"], entry)
+        return state.draft(args["call"], entry) if op == "draft" else state.settle(args["eid"], entry)
     if op == "reply":
         args = dict(args, response=state.store.get(args["response"]))
     if op in ("start", "retry", "reply", "boundary", "reconfigure"):
@@ -110,7 +112,7 @@ def replay(store, *, incomplete=False, worker=None, approve=None):
             raise ValueError(f"replay mismatch at sequence {seq}")
     outstanding = set(claims) - state.evaluations.keys()
     if incomplete and not state.stop:
-        allowed = set(state.pending)
+        allowed = set(state.pending) | {state.next_draft(call) for call in (*state.active, *state.held)}
         if not state.tracks:
             allowed.add("initial")
         if state.best:
@@ -230,7 +232,12 @@ class Run:
         self.setbacks = {}
         self.final_stop = False
         self.recovering = False
-        self.ended = {}
+        self.ended = {}  # Per call that the run stopped: why.
+        # Of working agents: what each file held at the last look and when, and the last version scored.
+        self.looks, self.scored = {}, {}
+        self.gained = {}  # When each working agent last saved a better version.
+        self.drafting = set()  # Calls with a version being scored.
+        self.late = {}  # Replies that wait for such a score.
 
     @classmethod
     def resume(cls, path, *, config=None, task=None, **kwargs):
@@ -243,7 +250,8 @@ class Run:
         with self.mutex:
             if kind == "reply":
                 args["response"] = self.store.put(args["response"])
-            effect = transition(self.state, kind, args, self.evaluator.results if kind == "settle" else None)
+            results = self.evaluator.results if kind in ("settle", "draft") else None
+            effect = transition(self.state, kind, args, results)
             self.store.append(kind, dict(args=args, effect=effect))
             if self.pause_when and self.pause_when(self.state):
                 self.paused = True
@@ -299,7 +307,6 @@ class Run:
         if (self.store.path / "pause").exists():
             self.paused = True
         now = time.monotonic()
-        # An agent call has no time limit of its own. It ends with the run's wall time.
         spent = bool(self.clock) and self.elapsed() >= self.cfg.wall
         if spent:
             self.state.budget.elapsed = self.elapsed()
@@ -310,18 +317,48 @@ class Run:
         if ending or pausing:
             self.final_stop = bool(ending)
             self.interrupt()
-        if self.cfg.call_timeout is not None:
-            for key, cancel in self.cancellations.items():
-                if now - self.started[key] >= self.cfg.call_timeout and not cancel.is_set():
-                    self.end(key, "timeout")
+        limit, patience = self.cfg.call_timeout, self.cfg.patience
+        for key, cancel in self.cancellations.items():
+            if cancel.is_set():
+                continue
+            if limit is not None and now - self.started[key] >= limit:
+                self.end(key, f"stopped at call_timeout after {limit:g} seconds")
+            elif patience is not None and key in self.gained and now - self.gained[key] >= patience:
+                self.end(key, f"stopped after {patience:g} seconds without a better version")
+            elif key in self.looks:
+                self.look(key, now)
+
+    def look(self, call, now):
+        """Score what a working agent has saved, one version at a time, so a good one is never lost."""
+        before, looked = self.looks[call]
+        if now - looked < LOOK or call in self.drafting:
+            return
+        name = self.state.active[call][0].artifact
+        text = read_back(name, self.home(call) / "work")[0]
+        self.looks[call] = text, now
+        # A file that is still changing is not a version yet.
+        if text is None or text != before or text == self.scored[call] or not self.task.fits(text):
+            return
+        # Leave enough of a limited evaluation budget for every round under way and for the final score.
+        rounds = 1 + len(self.state.active) + len(self.state.held)
+        final = self.task.repeats * len(self.task.instances("heldout" if self.task.heldout else "training"))
+        needed = rounds * len(self.task.instances("training")) + final
+        if self.evaluator.used + needed > self.cfg.evaluations:
+            return
+        self.scored[call] = text
+        self.submit_draft(call, self.state.next_draft(call), text)
+
+    def submit_draft(self, call, eid, text):
+        self.drafting.add(call)
+        self.watch(self.evaluator.submit(eid, text), ("draft", (call, eid)))
 
     def interrupt(self):
         for cancel in self.cancellations.values():
             cancel.set()
 
-    def end(self, call, fault):
+    def end(self, call, reason):
         """Stop one call for good. The run and every other call continue."""
-        self.ended[call] = fault
+        self.ended[call] = reason
         self.cancellations[call].set()
 
     def home(self, call):
@@ -360,9 +397,7 @@ class Run:
         ended = self.ended.pop(call, None)
         if ended and reply.fault in HELD:
             # The run ended this call itself. The provider did not fail.
-            reply.fault = ended
-            if ended == "timeout":
-                reply.error = f"stopped at call_timeout after {self.cfg.call_timeout:g} seconds"
+            reply.fault, reply.error = "timeout", ended
         reply.export = self.final_stop and bool(reply.fault)
         actor = self.state.active[call][0].actor
         effect = self.event("reply", call=call, response=asdict(reply), elapsed=self.elapsed(reply.duration))
@@ -370,6 +405,8 @@ class Run:
             eid = effect["evaluation"]
             self.submit(eid, self.state.pending[eid][0])
         held = effect.get("held")
+        if not held:
+            self.scored.pop(call, None)
         if not held and not effect.get("evaluation"):
             shutil.rmtree(self.home(call), ignore_errors=True)
         if reply.fault in ANSWERED:
@@ -438,7 +475,13 @@ class Run:
         if self.final_stop:
             # Nothing may start now. The provider only reads back what an earlier try left.
             self.cancellations[key].set()
-        self.started[key] = time.monotonic()
+        self.started[key] = now = time.monotonic()
+        if request.role == "worker":
+            # How long a round may go on is the run's decision, never the prompt's.
+            request = replace(request, steps=self.cfg.round_steps)
+            if self.cfg.drafts:
+                self.scored.setdefault(key, request.files[request.artifact])
+                self.looks[key], self.gained[key] = (None, now), now
         root = self.home(key)
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.tries[key] += 1
@@ -461,9 +504,21 @@ class Run:
         op, key = self.jobs.pop(future)
         result = future.result()
         if op == "reply":
-            self.receive(key, result)
-            self.cancellations.pop(key, None)
-            self.started.pop(key, None)
+            for known in (self.cancellations, self.started, self.looks, self.gained):
+                known.pop(key, None)
+            if key in self.drafting:
+                # The score of an earlier version decides what this round leaves behind.
+                self.late[key] = result
+            else:
+                self.receive(key, result)
+        elif op == "draft":
+            call, eid = key
+            effect = self.event("draft", call=call, eid=eid, entry=digest(self.evaluator.results[eid]))
+            self.drafting.discard(call)
+            if effect["gain"] and call in self.gained:
+                self.gained[call] = time.monotonic()
+            if call in self.late:
+                self.receive(call, self.late.pop(call))
         elif op == "settle":
             self.settle(key)
             if key.startswith("proposal-"):
@@ -473,6 +528,10 @@ class Run:
         s = self.state
         for eid, (artifact, *_) in list(s.pending.items()):
             self.submit(eid, artifact)
+        for eid, claim in list(self.evaluator.claims.items()):
+            if eid.startswith("draft-") and eid not in s.evaluations:
+                call = eid.removeprefix("draft-").rpartition("-")[0]
+                self.submit_draft(call, eid, self.store.get(claim["blob"]))
         began = {}
         for op, row in self.store.read():
             if op in ("start", "retry"):

@@ -26,6 +26,7 @@ The offline test suite covers these requirements. Expected data lives in `tests/
 - A missing, unreadable or oversized artifact is a failed attempt whose recorded reason reaches the next round. A failed call that edited the artifact is still evaluated.
 - Every attempt of a track appears in its next workspace.
 - A round may use its last step and still answer. One that goes past the limit is cut off, its edited artifact is scored, and the next round reads why. Prove it with a stub and with each real CLI.
+- The best version saved during a round is its result when the last file is worse, broken or missing, also after a time limit, a pause or a crash. An audit rebuilds the same result.
 - The tuning script finds the best combination under both metric directions, changes nothing when none is better, stops on time, leaves no files behind and names each mistake.
 
 ## Cost and isolation

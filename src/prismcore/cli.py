@@ -1,7 +1,9 @@
 """Command-line interface for offline and explicitly opted-in live runs."""
 
 import argparse
+import signal
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 from prismtrace.serialization import encode, parse
@@ -65,10 +67,15 @@ def parser():
                 "--exchange", choices=EXCHANGES, help="who decides on offers: orchestrators or a rule"
             )
             cmd.add_argument("--levels", type=parse, help="JSON mapping from level to milestones")
-            for key in ("parallel", "evaluation_parallel", "call_failures"):
+            for key in ("parallel", "evaluation_parallel", "call_failures", "round_steps"):
                 cmd.add_argument("--" + key.replace("_", "-"), type=int)
-            for key in ("call_timeout", "grace", "backoff", "outage"):
+            for key in ("call_timeout", "patience", "grace", "backoff", "outage"):
                 cmd.add_argument("--" + key.replace("_", "-"), type=float, help="seconds")
+            cmd.add_argument(
+                "--drafts",
+                action=argparse.BooleanOptionalAction,
+                help="score the versions a worker saves during its round, and keep the best",
+            )
         if name in ("run", "preview", "fork"):
             for key in (
                 "rounds",
@@ -129,6 +136,21 @@ def backend(config, task):
     )
 
 
+@contextmanager
+def pausing(path):
+    """An interrupt asks the run to pause, so its agents stop and its work is kept."""
+
+    def request(number, frame):
+        (path / "pause").touch(mode=0o600)
+
+    before = {number: signal.signal(number, request) for number in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        yield
+    finally:
+        for number, handler in before.items():
+            signal.signal(number, handler)
+
+
 def execute(args):
     options = vars(args)
     command = options.pop("command")
@@ -156,9 +178,11 @@ def execute(args):
         task, scorer = task_spec(task_path) if task_path else (state.task, None)
         if config.live:
             print(encode(preview(config)), file=sys.stderr, flush=True)
-        return Run.resume(
+        run = Run.resume(
             path, config=config, task=task, scorer=scorer, provider=backend(config, task), approve=approval
-        ).execute()
+        )
+        with pausing(path):
+            return run.execute()
     measured = options.pop("measured", None)
     config = configuration(options)
     if command == "preview":
@@ -176,7 +200,9 @@ def execute(args):
     if config.live:
         print(encode(preview(config)), file=sys.stderr, flush=True)
         provider.preflight()
-    return Run(path, config, task, provider, scorer=scorer).execute()
+    run = Run(path, config, task, provider, scorer=scorer)
+    with pausing(path):
+        return run.execute()
 
 
 def main(argv=None):

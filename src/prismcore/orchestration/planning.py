@@ -52,6 +52,7 @@ def preview(cfg, measured=None):
         slots=slots,
         possible_exchange_batches=count * len(times) if clocked else None,
         budget={name: record[name] for name in ("tokens", "wall", "evaluations", "cost")},
+        round={name: record[name] for name in ("round_steps", "call_timeout", "patience", "drafts")},
         expected_tokens_by_role=estimates,
         expected_cost=sum(costs.values()) if cfg.prices and costs.keys() == estimates.keys() else "unknown",
         expected_tokens=sum(estimates.values()) if None not in estimates.values() else "unknown",

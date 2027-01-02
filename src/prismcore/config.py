@@ -8,6 +8,8 @@ BOUNDS = ("rounds", "tokens", "wall", "evaluations")
 DAY = 86400  # The reference setting caps a run at 24 hours (paper, Appendix D).
 # Scripted runs spend nothing, so they carry their own accounting values. A live run states its own.
 SCRIPTED = dict(reserve=256, max_response=128, grace=1, backoff=0.05, outage=2, call_failures=3)
+# What one worker round of a live run may use, and whether its saved versions are scored while it works.
+LIVE = dict(round_steps=40, call_timeout=900, drafts=True)
 # The offline demo is small, and says so here. No other profile has a budget or a round count.
 DEMO = dict(rounds=3, tokens=10_000, evaluations=10_000, ordered=True)
 ORCHESTRATIONS = ("polyphonic", "fork-flush", "adaptive")
@@ -69,7 +71,10 @@ class Config:
     reserve: int | None = None
     max_response: int | None = None
     min_samples: int = 3
-    call_timeout: float | None = None
+    call_timeout: float | None = None  # Seconds that one try of any agent call may take.
+    round_steps: int | None = None  # Commands and file edits that one try of a worker may make.
+    patience: float | None = None  # Seconds a worker may go on without a better version.
+    drafts: bool = False  # Score the versions a worker saves during its round, and keep the best.
     grace: float = 0
     backoff: float | None = None
     outage: float | None = None
@@ -94,8 +99,11 @@ class Config:
         for name in ("reserve", "max_response"):
             if not positive(getattr(self, name)):
                 raise ValueError(f"{name} must be set to a positive integer")
-        if self.call_timeout is not None and not positive(self.call_timeout, integer=False):
-            raise ValueError("call_timeout must be positive or unset")
+        for name in ("call_timeout", "patience"):
+            if getattr(self, name) is not None and not positive(getattr(self, name), integer=False):
+                raise ValueError(f"{name} must be positive or unset")
+        if self.round_steps is not None and not positive(self.round_steps):
+            raise ValueError("round_steps must be a positive integer or unset")
         for name in ("backoff", "outage"):
             if not positive(getattr(self, name), integer=False):
                 raise ValueError(f"{name} must be set to a positive number of seconds")
@@ -117,7 +125,8 @@ class Config:
         ):
             raise ValueError("invalid model or effort")
         if any(
-            type(x) is not bool for x in (self.hard, self.ordered, self.live, self.directions, self.recon)
+            type(x) is not bool
+            for x in (self.hard, self.ordered, self.live, self.directions, self.recon, self.drafts)
         ):
             raise ValueError("invalid switch")
         if not nonnegative(self.explore_weight, integer=False):
@@ -173,6 +182,12 @@ class Config:
             raise ValueError("live requires a profile other than offline and an explicit model")
         if self.live and self.ordered:
             raise ValueError("dispatch-order commits are for scripted runs")
+        if self.drafts and self.ordered:
+            raise ValueError(
+                "drafts are scored as they appear, so they cannot be committed in dispatch order"
+            )
+        if self.patience is not None and not self.drafts:
+            raise ValueError("patience needs drafts, because only their scores show a better version")
         if not isinstance(self.levels, dict):
             raise ValueError("levels must be a mapping")
         levels = {int(k): v for k, v in self.levels.items()}
@@ -216,8 +231,8 @@ class Config:
     def profile(cls, name, **overrides):
         if name not in PROFILES:
             raise ValueError("unknown profile")
-        scripted = {} if overrides.get("live") else SCRIPTED
-        return cls(profile_name=name, **(scripted | PROFILES[name] | overrides))
+        defaults = LIVE if overrides.get("live") else SCRIPTED
+        return cls(profile_name=name, **(defaults | PROFILES[name] | overrides))
 
     def record(self):
         """The serializable form. An unset bound is null."""
