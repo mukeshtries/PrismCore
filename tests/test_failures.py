@@ -11,14 +11,14 @@ import time
 import unittest
 from pathlib import Path
 
-from prismcore.config import SCRIPTED, Config
+from prismcore.config import SCRIPTED
 from prismcore.evaluation.scoring import Scorer
 from prismcore.evaluation.task import demo
 from prismcore.providers.base import Reply, Request
 from prismcore.providers.scripted import Scripted
 from prismcore.runtime.engine import Run, audit, pause
 from prismtrace.storage import Store
-from tests.support import decisions, edit, live, offline, own_code, records, reply, stub, workspaces
+from tests.support import decisions, edit, live, offline, own_code, records, reply, rounds, stub, workspaces
 
 ROOT = Path(__file__).parents[1]
 DROPPED = "stream disconnected before completion: stream closed before response.completed"
@@ -69,7 +69,13 @@ def main(root):
     """The process that the SIGKILL tests start and kill."""
     root = Path(root)
     plan = json.loads((root / "plan.json").read_text())
-    Run(root / "run", live(), demo(), planned(root, *plan)).execute()
+    one_round(Run(root / "run", live(), demo(), planned(root, *plan)))
+
+
+def one_round(run):
+    """A plan of tries is for one round. The run then pauses with nothing left to do."""
+    with rounds(1):
+        return run.execute()
 
 
 class Case(unittest.TestCase):
@@ -92,13 +98,13 @@ class LoginPath(Case):
 
     def test_dropped_connection_is_retried_in_the_same_workspace(self):
         provider = planned(self.root, "drop", "drop", "work")
-        report = Run(self.path, live(), demo(), provider).execute()
-        self.assertEqual(report["stop"], "rounds", self.replies()[-1]["diagnostic"])
+        report = one_round(Run(self.path, live(), demo(), provider))
+        self.assertEqual(len(report["trace"]), 1, self.replies()[-1]["diagnostic"])
         tries = self.tries()
         self.assertEqual([row["found"] for row in tries], ["[0,0,0]", "[5,0,0]", "[5,0,0]"])
         for row in tries:
             # The workspace is kept. Everything else is new for each try, and the login stays out of it.
-            self.assertEqual(row["linked"], ["auth.json"])
+            self.assertEqual(row["linked"], ["auth.json", "sessions"])
             self.assertEqual(row["workspace"], [".tmp", "candidate.json", "context"])
             self.assertEqual((row["schema"], row["catalog"]), (["summary", "change"], "{}"))
         self.assertEqual(report["winner"]["artifact"], "[5,5,2]")
@@ -124,8 +130,7 @@ class LoginPath(Case):
 
     def test_sigkill_and_resume(self):
         self.killed("hang", "work")
-        report = Run.resume(self.path, provider=planned(self.root, "hang", "work")).execute()
-        self.assertEqual(report["stop"], "rounds")
+        report = one_round(Run.resume(self.path, provider=planned(self.root, "hang", "work")))
         self.assertEqual([row["found"] for row in self.tries()], ["[0,0,0]", "[5,0,0]"])
         self.assertEqual(report["winner"]["artifact"], "[5,5,2]")
         # The killed call is charged from its real elapsed time, and the retry once.
@@ -136,8 +141,7 @@ class LoginPath(Case):
     def test_sigkill_during_a_retry_charges_the_retry(self):
         plan = ("drop", "hang", "work")
         self.killed(*plan)
-        report = Run.resume(self.path, provider=planned(self.root, *plan)).execute()
-        self.assertEqual(report["stop"], "rounds")
+        report = one_round(Run.resume(self.path, provider=planned(self.root, *plan)))
         self.assertEqual([row["found"] for row in self.tries()], ["[0,0,0]", "[5,0,0]", "[5,0,0]"])
         self.assertEqual(report["calls"]["worker"], 3)
         self.assertEqual(report, audit(self.path))
@@ -153,7 +157,10 @@ class LoginPath(Case):
                 last = provider.call(work, threading.Event(), root / "call")
             self.assertEqual(last.error, "", last.diagnostic)
             rows = [json.loads(line) for line in (root / "tries.jsonl").read_text().splitlines()]
-            self.assertEqual([row["linked"] for row in rows], [["auth.json"] if name == "login" else []] * 2)
+            self.assertEqual(
+                [row["linked"] for row in rows],
+                [["auth.json", "sessions"] if name == "login" else ["sessions"]] * 2,
+            )
             seen.append([{k: v for k, v in row.items() if k not in ("pid", "linked")} for row in rows])
         self.assertEqual(*seen)
 
@@ -164,8 +171,8 @@ class LoginPath(Case):
         )
         provider.binary.write_text(text)
         report = Run(self.path, live(), demo(), provider).execute()
-        self.assertEqual((report["stop"], report["calls"]["worker"]), ("paused", 1))
-        self.assertEqual(self.replies()[0]["fault"], "auth")
+        self.assertEqual((report["stop"], report["calls"]["recon"]), ("paused", 1))
+        self.assertEqual(self.replies()[-1]["fault"], "auth")
         self.assertEqual(report["usage"]["tokens"], 0)
 
 
@@ -195,7 +202,7 @@ class SegmentEnd(Case):
                 spent.set()
             return False
 
-        cfg = offline(k=2, depth=1, rounds=5, schedule="off", ordered=False, **settings)
+        cfg = offline(k=2, depth=1, ordered=False, **settings)
         report = Run(self.path, cfg, demo(), Scripted(script=script), pause_when=watch).execute()
         fixed.set()
         return report, Scripted(script=script)
@@ -215,35 +222,6 @@ class SegmentEnd(Case):
                 self.assertEqual(after["winner"]["artifact"], "[5,5,2]")
                 self.assertEqual(audit(self.path), after)
 
-    def test_held_call_after_the_evaluation_limit(self):
-        report, provider = self.two_tracks("limit", evaluations=3)
-        self.assertEqual(report["stop"], "paused")
-        after = Run.resume(self.path, provider=provider).execute()
-        self.assertEqual(after["stop"], "evaluations")
-        self.assertEqual([row["id"] for row in after["trace"]], ["1:1", "2:1"])
-        self.assertEqual(audit(self.path), after)
-
-    def test_held_call_after_the_wall_time(self):
-        now = [0]
-
-        def script(req, work, cancel):
-            (work / req.artifact).write_text("[5,5,2]")
-            return Reply(error="usage limit", fault="limit", refused=True, duration=0.01)
-
-        def watch(state):
-            now[0] = 100 if state.held else 0
-            return False
-
-        cfg = Config.profile("solo", wall=50)
-        clock = dict(clock=lambda: now[0])
-        report = Run(self.path, cfg, demo(), Scripted(script=script), pause_when=watch, **clock).execute()
-        self.assertEqual(report["stop"], "paused")
-        after = Run.resume(self.path, provider=Scripted(script=script), **clock).execute()
-        # There is no time left for another call. The file the held call had edited is its export.
-        self.assertEqual((after["stop"], after["calls"]["worker"]), ("wall", 2))
-        self.assertEqual(after["winner"]["artifact"], "[5,5,2]")
-        self.assertEqual(audit(self.path), after)
-
     def test_changed_evaluator_with_a_held_call(self):
         class Changed(Scorer):
             changed = False
@@ -254,59 +232,30 @@ class SegmentEnd(Case):
         scorer = Changed(demo())
 
         def script(req, work, cancel):
+            if req.role != "worker":
+                return None
             scorer.changed = True
             return Reply(error="usage limit", fault="limit", refused=True, duration=0.01)
 
-        cfg = Config.profile("solo", rounds=1)
-        report = Run(self.path, cfg, demo(), Scripted(script=script), scorer=scorer).execute()
+        report = Run(self.path, offline("solo"), demo(), Scripted(script=script), scorer=scorer).execute()
         self.assertEqual(
             (report["stop"], report["evaluator_tampered"], report["winner"]), ("paused", True, None)
         )
         with self.assertRaisesRegex(ValueError, "evaluator changed"):
             Run.resume(self.path, provider=Scripted(script=script), scorer=scorer).execute()
 
-    def test_wall_time_spent_during_a_direction_call(self):
-        now = [0]
-
-        def script(req, work, cancel):
-            now[0] = 100
-            cancel.wait(5)
-            return Reply(error="interrupted", turns=[{"input": 10}])
-
-        cfg = offline(k=2, depth=1, wall=50, schedule="off", ordered=False)
-        report = Run(self.path, cfg, demo(), Scripted(script=script), clock=lambda: now[0]).execute()
-        self.assertEqual(report["stop"], "wall")
-        self.assertEqual(audit(self.path), report)
-
     def test_a_pause_does_not_wait_for_a_pending_retry(self):
         def script(req, work, cancel):
+            if req.role != "worker":
+                return None
             threading.Timer(0.2, pause, [self.path]).start()
             return Reply(error="failed", fault="transient", refused=True, duration=0.01)
 
         began = time.monotonic()
-        cfg = Config.profile("solo", rounds=1, backoff=8, outage=60)
+        cfg = offline("solo", backoff=8, outage=60)
         report = Run(self.path, cfg, demo(), Scripted(script=script)).execute()
         self.assertEqual(report["stop"], "paused")
         self.assertLess(time.monotonic() - began, 4)
-
-    def test_the_wall_time_does_not_wait_for_a_pending_retry(self):
-        now = [0]
-
-        def script(req, work, cancel):
-            (work / req.artifact).write_text("[5,5,2]")
-            return Reply(error="failed", fault="transient", refused=True, duration=0.01)
-
-        def watch(state):
-            now[0] = 100 if state.held else now[0]
-            return False
-
-        began = time.monotonic()
-        cfg = Config.profile("solo", wall=50, backoff=8, outage=60)
-        clock = dict(clock=lambda: now[0])
-        report = Run(self.path, cfg, demo(), Scripted(script=script), pause_when=watch, **clock).execute()
-        self.assertEqual((report["stop"], report["winner"]["artifact"]), ("wall", "[5,5,2]"))
-        self.assertLess(time.monotonic() - began, 4)
-        self.assertEqual(audit(self.path), report)
 
     def test_a_finished_run_does_not_wait_for_a_resting_track(self):
         def script(req, work, cancel):
@@ -315,16 +264,11 @@ class SegmentEnd(Case):
             if req.role == "worker":
                 return edit(req, work, "[5,5,2]", tokens=500)
 
-        for stop, settings in (
-            ("rounds", dict(rounds=1)),
-            ("tokens", dict(rounds=9, tokens=400, reserve=10)),
-        ):
-            with self.subTest(stop):
-                began = time.monotonic()
-                cfg = offline(k=2, depth=1, schedule="off", ordered=False, backoff=8, outage=60, **settings)
-                report = Run(self.root / stop, cfg, demo(), Scripted(script=script)).execute()
-                self.assertEqual(report["stop"], stop)
-                self.assertLess(time.monotonic() - began, 4)
+        began = time.monotonic()
+        cfg = offline(k=2, depth=1, ordered=False, backoff=8, outage=60, tokens=400, reserve=10)
+        report = Run(self.path, cfg, demo(), Scripted(script=script)).execute()
+        self.assertEqual(report["stop"], "tokens")
+        self.assertLess(time.monotonic() - began, 4)
 
 
 REPLAY = """
@@ -455,8 +399,8 @@ class Classification(Case):
 
 class SilentTurn(Case):
     def test_edited_artifact_of_a_silent_turn_is_scored(self):
-        report = Run(self.path, live(), demo(), planned(self.root, "silent", "work")).execute()
-        self.assertEqual((report["stop"], report["calls"]["worker"]), ("rounds", 1))
+        report = one_round(Run(self.path, live(), demo(), planned(self.root, "silent", "work")))
+        self.assertEqual(report["calls"]["worker"], 1)
         self.assertEqual((report["trace"][0]["status"], report["winner"]["artifact"]), ("ok", "[5,0,0]"))
         self.assertEqual(report, audit(self.path))
 
@@ -464,8 +408,9 @@ class SilentTurn(Case):
 class OneCall(Case):
     """Items 4 and 5: a call that fails alone ends alone."""
 
-    def nine(self, bad, **settings):
-        """Nine tracks. `bad(req, work, cancel)` may answer for a call. Every other call succeeds."""
+    def nine(self, bad, number=3, **settings):
+        """Nine tracks. `bad(req, work, cancel)` may answer for a call. Every other call succeeds, and 2.2 has
+        an idea in its second round."""
         tries = []
 
         def script(req, work, cancel):
@@ -474,14 +419,16 @@ class OneCall(Case):
                 tries.append((req.role, req.actor, req.round))
                 return answer
             if req.role == "worker":
-                return edit(req, work, own_code(req.actor))
+                better = req.actor == "2.2" and req.round > 1
+                return edit(req, work, "[5,5,3]" if better else own_code(req.actor))
             if req.role == "receiver":
                 return reply(decisions(dict.fromkeys(records(work), "ignore")))
 
-        cfg = offline(**(dict(rounds=3, schedule="off", tokens=100_000, ordered=False) | settings))
+        cfg = offline(**(dict(tokens=100_000, ordered=False, stall_rounds=99) | settings))
         # A run that never stops on its own is stopped here, so the test fails instead of hanging.
         guard = dict(pause_when=lambda state: len(state.trace) > 200)
-        report = Run(self.path, cfg, demo(), Scripted(script=script), **guard).execute()
+        with rounds(number):
+            report = Run(self.path, cfg, demo(), Scripted(script=script), **guard).execute()
         self.assertEqual(audit(self.path), report)
         return report, tries
 
@@ -495,7 +442,7 @@ class OneCall(Case):
                 return self.dropped()
 
         report, tries = self.nine(bad)
-        self.assertEqual(report["stop"], "rounds")
+        self.assertEqual(report["held"], [])
         self.assertEqual(len(tries), SCRIPTED["call_failures"])
         rows = {row["id"]: row for row in report["trace"]}
         self.assertEqual(len(rows), 27)
@@ -516,7 +463,7 @@ class OneCall(Case):
                         return Reply(error="rejected", fault=fault, refused=True, duration=0.01)
 
                 report, tries = self.nine(bad)
-                self.assertEqual(report["stop"], "rounds")
+                self.assertEqual(report["held"], [])
                 self.assertEqual(len(tries), 1 if fault == "request" else SCRIPTED["call_failures"])
                 self.assertEqual((report["winner"]["id"], report["failed_attempts"]), ("1.1:1", 0))
 
@@ -525,13 +472,13 @@ class OneCall(Case):
             if (req.role, req.actor) == ("receiver", "1.1"):
                 return self.dropped()
 
-        report, tries = self.nine(bad, schedule="rounds", levels={1: [1], 2: []})
-        self.assertEqual(report["stop"], "rounds")
+        report, tries = self.nine(bad, number=4)
+        self.assertEqual(report["held"], [])
         self.assertEqual(len(tries), SCRIPTED["call_failures"])
         logged = [row for row in report["decisions"] if row["track"] == "1.1"]
         self.assertEqual([(row["status"], row["actions"]) for row in logged], [("provider_error", [])])
         self.assertIn(DROPPED, logged[0]["reason"])
-        self.assertEqual(sum(row["id"].startswith("1.1:") for row in report["trace"]), 3)
+        self.assertEqual(sum(row["id"].startswith("1.1:") for row in report["trace"]), 4)
 
     def test_a_rejected_direction_call_pauses_with_the_reason(self):
         fixed = []
@@ -540,7 +487,7 @@ class OneCall(Case):
             if req.role == "root" and not fixed:
                 return Reply(error="context window exceeded", fault="request", refused=True, duration=0.01)
 
-        cfg = offline(k=2, depth=1, rounds=1, schedule="off")
+        cfg = offline(k=2, depth=1, tokens=500)
         report = Run(self.path, cfg, demo(), Scripted(script=script)).execute()
         self.assertEqual((report["stop"], report["calls"]["root"]), ("paused", 1))
         held = [(row["role"], row["fault"], row["reason"]) for row in report["held"]]
@@ -548,18 +495,7 @@ class OneCall(Case):
         self.assertEqual(audit(self.path), report)
         fixed.append(True)
         after = Run.resume(self.path, provider=Scripted(script=script)).execute()
-        self.assertEqual((after["stop"], after["held"]), ("rounds", []))
-
-    def test_a_timed_out_direction_call_pauses_with_the_reason(self):
-        def script(req, work, cancel):
-            cancel.wait(5)
-            return Reply(error="interrupted", turns=[{"input": 10}])
-
-        cfg = offline(k=2, depth=1, rounds=1, schedule="off", call_timeout=0.3)
-        report = Run(self.path, cfg, demo(), Scripted(script=script)).execute()
-        self.assertEqual((report["stop"], report["held"][0]["fault"]), ("paused", "timeout"))
-        self.assertIn("call_timeout", report["held"][0]["reason"])
-        self.assertEqual(audit(self.path), report)
+        self.assertEqual((after["stop"], after["held"]), ("tokens", []))
 
     def test_an_outage_wastes_no_round_even_past_the_limit(self):
         # Eight calls succeed just after the first failure. Then nothing does: that is an outage.
@@ -574,46 +510,14 @@ class OneCall(Case):
         self.assertEqual(len(report["held"]), 9)
 
     def test_a_provider_that_rejects_everything_is_an_outage(self):
-        # A rejected request costs nothing, so only the outage can end a run with no round count.
+        # A rejected request costs nothing, so the budget alone would never end this.
         def bad(req, work, cancel):
             if req.role == "worker":
                 return Reply(error="invalid request", fault="request", refused=True, duration=0.01)
 
-        report, tries = self.nine(bad, k=1, depth=0, rounds=None, outage=0.5)
+        report, tries = self.nine(bad, number=10**6, k=1, depth=0, outage=0.5)
         self.assertEqual(report["stop"], "paused")
         self.assertLess(len(tries), 10)
-
-    def test_a_timed_out_call_ends_alone(self):
-        for edited in (False, True):
-            with self.subTest(edited=edited):
-                self.path = self.root / str(edited)
-
-                def bad(req, work, cancel):
-                    if (req.role, req.actor, req.round) == ("worker", "1.1", 1):
-                        if edited:
-                            (work / req.artifact).write_text("[5,5,2]")
-                        cancel.wait(5)
-                        return Reply(error="interrupted", turns=[{"input": 10}])
-
-                report, tries = self.nine(bad, call_timeout=0.4)
-                self.assertEqual((report["stop"], len(tries), len(report["trace"])), ("rounds", 1, 27))
-                rows = {row["id"]: row for row in report["trace"]}
-                self.assertEqual(rows["1.1:1"]["status"], "ok" if edited else "provider_error")
-                self.assertEqual(report["failed_attempts"], 0 if edited else 1)
-                if not edited:
-                    files = [w["files"] for w in workspaces(Store(self.path)) if w["actor"] == "1.1"]
-                    self.assertIn("call_timeout", files[1]["context/attempts.jsonl"])
-
-    def test_a_timed_out_receiver_ends_alone(self):
-        def bad(req, work, cancel):
-            if (req.role, req.actor) == ("receiver", "1.1"):
-                cancel.wait(5)
-                return Reply(error="interrupted", turns=[{"input": 10}])
-
-        report, tries = self.nine(bad, schedule="rounds", levels={1: [1], 2: []}, call_timeout=0.4)
-        self.assertEqual((report["stop"], len(tries), len(report["trace"])), ("rounds", 1, 27))
-        logged = [row for row in report["decisions"] if row["track"] == "1.1"]
-        self.assertEqual([(row["status"], row["actions"]) for row in logged], [("provider_error", [])])
 
 
 if __name__ == "__main__":

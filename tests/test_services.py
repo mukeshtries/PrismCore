@@ -51,7 +51,7 @@ class Accounting(unittest.TestCase):
         self.assertEqual(b.reported, 0)
 
     def test_multi_turn_and_prices(self):
-        b = Budget(offline(prices={"input": 0.01, "cached_input": 0.002, "output": 0.02}, cost=1))
+        b = Budget(offline(prices={"input": 0.01, "cached_input": 0.002, "output": 0.02}))
         charge = b.charge(
             "worker",
             [
@@ -66,8 +66,6 @@ class Accounting(unittest.TestCase):
         self.assertAlmostEqual(b.cost, 0.74)
         self.assertEqual(b.calls, 1)
         self.assertEqual(charge["turns"], 2)
-        b.charge("worker", [{"input": 20, "output": 10}], 1)
-        self.assertEqual(b.stop, "cost")
 
     def test_invalid_subsets_are_not_trusted(self):
         b = Budget(offline(max_response=10))
@@ -109,7 +107,7 @@ class Evaluation(unittest.TestCase):
 
         ids = f["submission_content_ids"]
         barrier = threading.Barrier(len(ids))
-        with Evaluator(self.store, task, Letters(), 100) as ev:
+        with Evaluator(self.store, task, Letters()) as ev:
 
             def submit(item):
                 n, code = item
@@ -121,22 +119,13 @@ class Evaluation(unittest.TestCase):
             self.assertEqual(len(results), f["expected_submission_events"])
             self.assertEqual(sum(r["hit"] for r in results), f["expected_cache_hits"])
             self.assertEqual(len(ev.cache), f["expected_unique_candidates"])
-            self.assertEqual(ev.used, f["expected_instance_evaluations"])
+            self.assertEqual(sum(r["charge"] for r in results), f["expected_instance_evaluations"])
             self.assertFalse(ev.submit("hold", "P", split="heldout").result()["hit"])
             self.assertFalse(ev.submit("other", "P", instances=[2, 3, 4]).result()["hit"])
         changed = Letters()
         changed.identity = "changed"
-        with Evaluator(self.store, task, changed, 100) as ev:
+        with Evaluator(self.store, task, changed) as ev:
             self.assertFalse(ev.submit("new", "P").result()["hit"])
-
-    def test_atomic_limit_allows_hits(self):
-        with Evaluator(self.store, self.task, self.scorer, len(self.task.training)) as ev:
-            with ThreadPoolExecutor(4) as pool:
-                results = list(pool.map(lambda n: ev.submit(str(n), f"[1,2,{n}]").result(), range(4)))
-            self.assertEqual(sum(r["result"]["status"] == "ok" for r in results), 1)
-            self.assertEqual(ev.used, len(self.task.training))
-            winner = next(r for r in results if r["result"]["status"] == "ok")
-            self.assertTrue(ev.submit("repeat", winner["artifact"]).result()["hit"])
 
     def test_invalid_score_and_private_feedback(self):
         class Invalid:
@@ -145,7 +134,7 @@ class Evaluation(unittest.TestCase):
             def score(self, artifact, instances):
                 return Result("ok", float("nan"), [])
 
-        with Evaluator(self.store, self.task, Invalid(), 100) as ev:
+        with Evaluator(self.store, self.task, Invalid()) as ev:
             result = ev.submit("a", "x").result()["result"]
             self.assertIsNone(result["score"])
             self.assertEqual(result["status"], "invalid_score")
@@ -173,7 +162,7 @@ class Evaluation(unittest.TestCase):
         ):
             self.assertEqual(checked(bad, 1).status, "invalid_score")
         with Evaluator(
-            self.store, self.task, type("Mean", (), dict(identity="mean", score=lambda *_: mean))(), 100
+            self.store, self.task, type("Mean", (), dict(identity="mean", score=lambda *_: mean))()
         ) as ev:
             self.assertEqual(ev.submit("a", "x", instances=[1, 2, 3, 4, 5]).result()["result"]["score"], 0.8)
 
@@ -194,7 +183,7 @@ class Evaluation(unittest.TestCase):
 
         for parallel in (1, 3):
             peak.clear()
-            with Evaluator(self.store, self.task, Slow(), 1000, parallel) as ev:
+            with Evaluator(self.store, self.task, Slow(), parallel) as ev:
                 futures = [ev.submit(f"{parallel}-{n}", f"candidate {parallel} {n}") for n in range(6)]
                 self.assertTrue(all(f.result()["result"]["status"] == "ok" for f in futures))
             self.assertEqual(max(peak), parallel)
@@ -223,20 +212,20 @@ class Evaluation(unittest.TestCase):
         self.assertGreater(score.score, 0)
 
     def test_unfinished_journal_reconciliation(self):
-        with Evaluator(self.store, self.task, self.scorer, 100) as ev:
+        with Evaluator(self.store, self.task, self.scorer) as ev:
             got = ev.submit("one", self.task.initial).result()
-        with Evaluator(self.store, self.task, self.scorer, 100) as ev:
+        with Evaluator(self.store, self.task, self.scorer) as ev:
             self.assertEqual(got, ev.submit("one", self.task.initial).result())
-            self.assertEqual(ev.used, len(self.task.training))
+            self.assertEqual(got["charge"], len(self.task.training))
             with self.assertRaises(ValueError):
                 ev.submit("one", "[0,0,1]")
 
     def test_independent_final_repeats(self):
         task = Task("public", "[0]", "min", [[1]], [[2]], repeats=3)
-        with Evaluator(self.store, task, Scorer(task), 100) as ev:
+        with Evaluator(self.store, task, Scorer(task)) as ev:
             results = [
                 ev.submit(f"final-{i}", "[0]", split="heldout", repeat=i).result()
                 for i in range(task.repeats)
             ]
             self.assertFalse(any(r["hit"] for r in results))
-            self.assertEqual(ev.used, 3)
+            self.assertEqual(sum(r["charge"] for r in results), 3)

@@ -1,4 +1,4 @@
-"""Observational access audit (paper A.7). It reads recorded commands and reports. It decides nothing."""
+"""Observational access audit. It reads recorded commands and reports. It decides nothing."""
 
 import os
 import re

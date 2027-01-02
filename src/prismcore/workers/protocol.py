@@ -3,9 +3,9 @@
 Only structure is checked. Length, line count and wording are never a reason to reject.
 """
 
-# What a receiver may answer. Only the exchange rule `score`, which makes no call, also adopts.
-CHOICES = ("ignore", "combine")
-ACTIONS = (*CHOICES, "adopt")
+ACTIONS = ("ignore", "combine")
+# The two kinds of worker round: try one new idea, or improve the track's best version in small steps.
+EXPLORE, OPTIMIZE = "explore", "optimize"
 DIRECTION = ("representation", "construction", "improvement")
 
 
@@ -31,7 +31,7 @@ def directions(data, count):
     return rows
 
 
-def validate_decisions(data, batch, allowed=ACTIONS):
+def validate_decisions(data, batch):
     rows = data.get("decisions") if isinstance(data, dict) else None
     if not isinstance(rows, list) or len(rows) != len(batch):
         raise ValueError(f"expected one decision for each of the {len(batch)} slots")
@@ -44,7 +44,7 @@ def validate_decisions(data, batch, allowed=ACTIONS):
         if slot in actions:
             raise ValueError(f"slot {slot} has more than one decision")
         action = row.get("action")
-        if action not in allowed:
+        if action not in ACTIONS:
             raise ValueError(f"slot {slot} has no valid action")
         note = row.get("note")
         if action == "combine":
@@ -110,7 +110,7 @@ def schema(role):
             decisions=array(
                 obj(
                     slot=string,
-                    action={"type": "string", "enum": list(CHOICES)},
+                    action={"type": "string", "enum": list(ACTIONS)},
                     reason=string,
                     note={"type": ["string", "null"]},
                 )

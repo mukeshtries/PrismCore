@@ -22,8 +22,8 @@ from prismtrace.serialization import encode, parse
 
 from ..workers.protocol import schema
 from ..workers.protocol import text as one_line
-from .base import Reply
-from .cli import STATUSES, Cli, LoginError, missing_programs, try_programs
+from .base import SESSION, Reply
+from .cli import STATUSES, Cli, LoginError, less, missing_programs, newest, rows, try_programs
 
 # The service of a ChatGPT plan. An API key is billed at another address.
 CHATGPT = "https://chatgpt.com/backend-api/codex"
@@ -94,6 +94,8 @@ REQUIRED_FLAGS = (
     "--model",
     "--strict-config",
 )
+# Where the CLI keeps the conversations of its home, one file each.
+ROLLOUT = "**/rollout-*.jsonl"
 USAGE = {
     "input_tokens": "input",
     "cached_input_tokens": "cached_input_subset",
@@ -166,8 +168,11 @@ def check_agent_tools(payload):
         raise ValueError("Codex did not expose the shell to the agent")
 
 
-def parse_events(text, stderr="", code=0, interrupted=False):
-    """Read the CLI's JSONL. Tool use is recorded, unknown events are logged, and usage is never judged."""
+def parse_events(text, stderr="", code=0, interrupted=False, earlier=None):
+    """Read the CLI's JSONL. Tool use is recorded, unknown events are logged, and usage is never judged.
+
+    `earlier` is what the session had used before. The CLI counts the whole session.
+    """
     reply = Reply(diagnostic=text + stderr)
     started = completed = turns_started = 0
     message = None
@@ -198,7 +203,7 @@ def parse_events(text, stderr="", code=0, interrupted=False):
                 finished, failed, problem = True, False, ""
                 usage = event.get("usage")
                 usage = usage if isinstance(usage, dict) else {}
-                reply.turns.append({USAGE[k]: usage[k] for k in USAGE if k in usage})
+                reply.turns.append(less({USAGE[k]: usage[k] for k in USAGE if k in usage}, earlier or {}))
             elif kind in ("turn.failed", "error"):
                 failed = True
                 problem = said(event.get("error") if kind == "turn.failed" else event) or problem
@@ -549,8 +554,9 @@ class Codex(Cli):
     def session(self, root, role, agent, port=None):
         """Set up one try of a call: its command line, environment and workspace.
 
-        Only the workspace belongs to the assignment and outlives the try. The CLI home, login link,
-        schema and catalog are in a new directory each time, so nothing an earlier try left can matter.
+        The workspace and a worker's session belong to the assignment and outlive the try. The CLI home,
+        login link, schema and catalog are in a new directory each time, so nothing else an earlier try
+        left can matter.
         A local endpoint and the saved login share every step except the login itself.
         """
         root = Path(root).resolve()
@@ -571,7 +577,21 @@ class Codex(Cli):
                 # commands no access to the CLI's home.
                 (Path(env["CODEX_HOME"]) / "auth.json").symlink_to(auth)
                 self.verify_login(cmd, work, env)
-            yield [*cmd, *self.command_line(path, catalog, port, work if agent else None)], env, work
+            kept = None
+            if role == "worker":
+                kept = root / SESSION
+                kept.mkdir(mode=0o700, exist_ok=True)
+                (Path(env["CODEX_HOME"]) / "sessions").symlink_to(kept)
+            yield [*cmd, *self.command_line(path, catalog, port, work if agent else None, kept)], env, work
+
+    def counted(self, kept):
+        last = newest(kept, ROLLOUT)
+        for row in rows(last) if last else ():
+            payload = row.get("payload") or {}
+            if payload.get("type") == "token_count" and payload.get("info"):
+                total = payload["info"]["total_token_usage"]
+                return dict(earlier={name: total[key] for key, name in USAGE.items() if key in total})
+        return {}
 
     @staticmethod
     def verify_login(cmd, work, env):
@@ -586,12 +606,13 @@ class Codex(Cli):
             raise LoginError("saved Codex login is unavailable")
         check_login(status.stdout + status.stderr)
 
-    def command_line(self, path, catalog=None, port=None, work=None):
+    def command_line(self, path, catalog=None, port=None, work=None, kept=None):
+        """`kept` is the session folder of a worker. Without one the CLI saves nothing."""
         args = [
             "--no-daemon",
             "exec",
             "--json",
-            "--ephemeral",
+            *([] if kept else ["--ephemeral"]),
             "--skip-git-repo-check",
             "--ignore-user-config",
             "--ignore-rules",
@@ -631,7 +652,9 @@ class Codex(Cli):
         ]
         if catalog:
             args += ["-c", f"model_catalog_json={encode(str(catalog))}"]
-        return [*args, *model_provider(port), "-"]
+        last = kept and newest(kept, ROLLOUT)
+        # The name of a session file ends with the session's id.
+        return [*args, *model_provider(port), *(["resume", last.stem[-36:]] if last else []), "-"]
 
     def verify_tools(self, agent=False):
         """Run the exact command line against a local probe and inspect the tools it offers."""
@@ -747,7 +770,9 @@ class Codex(Cli):
 
             version = probe("--version").strip()
             help_text = probe("--no-daemon", "exec", "--help")
-            if not version.startswith("codex-cli ") or not all(flag in help_text for flag in REQUIRED_FLAGS):
+            known = all(flag in help_text for flag in REQUIRED_FLAGS)
+            known = known and "[SESSION_ID]" in probe("--no-daemon", "exec", "resume", "--help")
+            if not version.startswith("codex-cli ") or not known:
                 raise ValueError("unsupported Codex CLI flags")
             check_features(probe(*self.flags(DISABLED), "features", "list"))
             check_features(probe(*self.flags(AGENT_DISABLED), "features", "list"), AGENT_DISABLED)

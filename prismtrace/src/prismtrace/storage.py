@@ -55,6 +55,9 @@ class Store:
             raise ValueError(f"damaged blob {key}")
         return parse(data)
 
+    def holds(self, key):
+        return (self.blobs / key).is_file()
+
     def read(self, name="events"):
         previous = None
         rows = []

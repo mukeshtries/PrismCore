@@ -3,42 +3,72 @@
 import hashlib
 import subprocess
 import sys
+import threading
+from contextlib import contextmanager
 from pathlib import Path
+from unittest.mock import patch
 
 from prismcore.config import SCRIPTED, Config
 from prismcore.evaluation import sandbox
 from prismcore.evaluation.external import External
-from prismcore.evaluation.task import Task
+from prismcore.evaluation.task import Task, demo
+from prismcore.orchestration.policy import Policy
 from prismcore.providers.base import Reply
 from prismcore.providers.codex import Codex
+from prismcore.runtime.engine import Run, audit, pause
 from prismtrace.serialization import parse
+from prismtrace.storage import Store
 
 PYTHON = str(Path(sys.executable).resolve())
 PREFIX = str(Path(sys.base_prefix).resolve())
 
 
-def offline(**settings):
-    """The demo profile: three rounds, a 10,000-token budget and dispatch-order commits."""
-    return Config.profile("offline", **settings)
+def offline(profile=None, **settings):
+    """A scripted run: nine tracks, a 10,000-token budget and dispatch-order commits."""
+    return Config.build(profile, **settings)
 
 
 def live(**settings):
-    """A live solo configuration for a stub binary. Nothing here can reach a model."""
-    settings = dict(model="test-model", tokens=100_000, rounds=1) | settings
-    return Config.profile("solo", live=True, **(SCRIPTED | settings))
+    """A live configuration of one track for a stub binary. Nothing here can reach a model."""
+    settings = SCRIPTED | dict(ordered=False, model="test-model", tokens=100_000) | settings
+    return Config.build("solo", live=True, **settings)
 
 
-# Every stub answers the login check, and proves that only the fake login was linked into a clean home.
+@contextmanager
+def rounds(number):
+    """Give every track this many rounds. A run then has nothing left to do before its budget is spent, so it
+    pauses. PrismCore itself has no such limit."""
+    order = Policy.order
+
+    def few(policy, ready, tracks):
+        return order(policy, [track for track in ready if track.round < number], tracks)
+
+    with patch.object(Policy, "order", few):
+        yield
+
+
+# Every stub answers the login check, and proves that only the fake login was linked into a clean home. It also
+# writes the analysis that comes before the search, so the rest of a stub is about the calls after that.
 LOGIN = """#!{python}
 import json, os, pathlib, sys
 home = pathlib.Path(os.environ['CODEX_HOME'])
-linked = os.listdir(home)
+linked = sorted(os.listdir(home))
 if sys.argv[-2:] == ['login', 'status']:
-    assert linked == ['auth.json'] and (home / 'auth.json').read_text() == 'fake login'
+    # A worker's sessions are linked too, because they are kept with the run.
+    assert linked in (['auth.json'], ['auth.json', 'sessions']) and (home / 'auth.json').read_text() == 'fake login'
     print('Logged in using ChatGPT')
     sys.exit()
 def show(**event):
     print(json.dumps(event), flush=True)
+if '--output-schema' in sys.argv:
+    wanted = json.loads(pathlib.Path(sys.argv[sys.argv.index('--output-schema') + 1]).read_text())['required']
+    if 'bottlenecks' in wanted:
+        sys.stdin.read()
+        show(type='thread.started', thread_id='analysis')
+        show(type='turn.started')
+        show(type='item.completed', item=dict(id='a', type='agent_message', text=json.dumps(dict.fromkeys(wanted, 'x'))))
+        show(type='turn.completed', usage=dict(input_tokens=50, output_tokens=50))
+        sys.exit()
 """
 
 
@@ -159,3 +189,55 @@ for n, instance in enumerate(request["instances"]):
     rows.append(dict(status=status, score=1 if status == "ok" else 0, feedback=outcome["memory_limit"]))
 print(json.dumps(dict(status="ok", score=sum(row["score"] for row in rows) / len(rows), feedback=rows)))
 """
+
+
+ANALYSIS = dict(bottlenecks="b", opportunities="o", brief="b")
+
+
+def check_sessions(case, serve, provider, model, seen, shell, finish):
+    """An optimize round through a real CLI, paused in its middle and resumed.
+
+    The adapter's test says how its stand-in works: `seen(request)` is everything the model is shown, and
+    `shell(command)` and `finish(**body)` are its two answers. `provider(server)` is the adapter.
+    """
+    path, told = case.root / "run", []
+
+    def respond(request):
+        text = seen(request)
+        if "write a brief that helps" in text:
+            return finish(**ANALYSIS)
+        told.append(text)
+        if len(told) == 6:
+            threading.Thread(target=pause, args=(path,)).start()
+        return [
+            shell("echo '[5,5,4]' > candidate.json; echo ROUND-$((0+1))"),
+            finish(summary="moved", change="round one"),
+            shell("echo ROUND-$((1+1))"),
+            finish(summary="nothing", change="round two"),
+            shell("echo '[5,5,3]' > candidate.json; echo LOOP-$((0+1))"),
+            shell("sleep 60"),
+            finish(summary="tuned", change="five loops"),
+        ][len(told) - 1]
+
+    with serve(respond) as server, rounds(3):
+        cfg = offline("solo", model=model, stall_rounds=1, speculative_grace=0)
+        half = Run(path, cfg, demo(), provider(server)).execute()
+        case.assertEqual((half["stop"], len(half["trace"]), len(told)), ("paused", 2, 6))
+        case.assertEqual([row["fault"] for row in half["held"]], ["interrupted"])
+        report = Run.resume(path, provider=provider(server)).execute()
+    case.assertEqual(getattr(server, "unexpected", []), [])
+    case.assertEqual([row["kind"] for row in report["trace"]], ["explore", "explore", "optimize"])
+    case.assertEqual((report["winner"]["artifact"], report["winner"]["score"]), ("[5,5,3]\n", 2.0))
+    # The second explorer is new. The optimizer remembers the first one, which made the best version, and
+    # after the pause it also remembers its own first loop.
+    marks = ("ROUND-1", "ROUND-2", "LOOP-1")
+    case.assertEqual(
+        [[mark for mark in marks if mark in text] for text in told],
+        [[], ["ROUND-1"], [], ["ROUND-2"], ["ROUND-1"], ["ROUND-1", "LOOP-1"], ["ROUND-1", "LOOP-1"]],
+    )
+    # A continued session is charged only for what it adds.
+    store = Store(path)
+    replies = [store.get(row["args"]["response"]) for op, row in store.read() if op == "reply"]
+    spent = [sum(turn.get("input", 0) for turn in reply["turns"]) for reply in replies if reply["session"]]
+    case.assertEqual((len(spent), spent[:2], spent[3]), (4, [200, 200], 100))
+    case.assertEqual(report, audit(path))

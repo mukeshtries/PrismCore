@@ -1,6 +1,6 @@
 # FrontierCS
 
-The four problems of the paper from [github.com/FrontierCS/Frontier-CS](https://github.com/FrontierCS/Frontier-CS): 0, 45, 46 and 167. None of the benchmark's files are stored here. Point the tasks at a local checkout:
+Four problems from [github.com/FrontierCS/Frontier-CS](https://github.com/FrontierCS/Frontier-CS): 0, 45, 46 and 167. None of the benchmark's files are stored here. Point the tasks at a local checkout:
 
 ```sh
 git clone --filter=blob:none --sparse https://github.com/FrontierCS/Frontier-CS.git /path/to/checkout
@@ -8,7 +8,7 @@ cd /path/to/checkout
 git checkout 61bfa6dd95caeca4bbafbd1dd4afd0966245f390
 git sparse-checkout set algorithmic/judge algorithmic/problems/0 algorithmic/problems/45 algorithmic/problems/46 algorithmic/problems/167
 export FRONTIERCS=/path/to/checkout
-prismcore run runs/cs0 --task examples/frontiercs/cs0.json --profile solo --rounds 1
+prismcore run runs/cs0 --task examples/frontiercs/cs0.json --profile solo --tokens 200
 ```
 
 The tasks need macOS and the Xcode command line tools in `/Library/Developer/CommandLineTools`. Each task holds a digest of its problem's test cases. Another version of the data stops the evaluation instead of giving a score that cannot be compared.
@@ -34,5 +34,5 @@ The task score is the mean over all cases, and higher is better. A case that cra
 
 - **Compiler.** Apple's clang, where the benchmark's judge uses g++. `bits/stdc++.h` is a small header here, because clang has none. A worker gets the same header.
 - **Limits.** Processor time is limited to the problem's time limit and elapsed time to twice that, as in the judge. macOS does not enforce a memory limit while a program runs, so memory is checked after it ends.
-- **Starting programs.** The paper does not publish its own. The ones in `initial/` are short, valid and weak.
+- **Starting programs.** The ones in `initial/` are short, valid and weak.
 - **Cores.** macOS cannot reserve a core for a program. `cs45` and `cs46` run one case at a time. `cs0` and `cs167` run four at once, because a candidate that uses all its time would otherwise take 2 and 25 minutes to score. A candidate that stops just before its limit can lose a case on a busy machine. Set `--jobs` to 1 in the task file to avoid this.

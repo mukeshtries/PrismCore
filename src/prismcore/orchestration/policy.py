@@ -1,9 +1,9 @@
-"""Adaptive orchestration policy: what a round was worth, and what follows from it.
+"""The search policy: what a round was worth, and what follows from it.
 
 One measure drives the search: how much a round gained over its starting candidate for the tokens it
 cost, compared with the other rounds of the run. It decides which track runs first, when a track looks
-at the ideas of others, when an idea is shared at once and when a track changes its direction. Pure
-policy with no provider, evaluator or storage dependencies.
+at the ideas of others, when an idea is shared at once, and when a track stops exploring to optimize its
+best version or to change its direction. Pure policy with no provider, evaluator or storage dependencies.
 """
 
 import difflib
@@ -12,12 +12,15 @@ from collections import Counter
 from dataclasses import dataclass
 from statistics import median
 
+from ..workers.protocol import EXPLORE, OPTIMIZE
 from .search import better
 from .search import select as base_select
 
 DIFF_LINES = 200
 # What a round was worth.
 WEAK, ORDINARY, BREAKTHROUGH = "weak", "ordinary", "breakthrough"
+# What a track may do next instead of a round.
+REDIRECT = "redirect"
 
 
 def changed_line_ratio(before, after):
@@ -65,7 +68,7 @@ class Idea:
     cost: int
 
 
-class AdaptivePolicy:
+class Policy:
     """Measures every round, and holds the ideas, the grace branches and the one-round memory."""
 
     def __init__(self, cfg, metric):
@@ -79,11 +82,10 @@ class AdaptivePolicy:
         self.signals = []  # The weak rounds and breakthroughs that no exchange has answered yet.
         self.speculative = {}  # Per track: active SpeculativeBranch or None.
         self.last_attempt = {}  # Per track: immediate previous worker Candidate (temporary 1-round memory).
-        self.redirects = 0
+        self.optimized = {}  # Per track that is optimizing: whether its last round improved its best.
 
     def reset_for_fork(self):
-        """Keep what the search learned. Only the redirect count and open signals belong to a segment."""
-        self.redirects = 0
+        """Keep what the search learned. Only the open signals belong to a segment."""
         self.signals = []
 
     def in_speculative(self, name):
@@ -127,14 +129,33 @@ class AdaptivePolicy:
         return sorted(ready_tracks, key=lambda t: (-self.priority(t, tracks), t.round, t.name))
 
     def stalled(self, track):
-        """Whether the track has had its weak rounds in a row and a redirection is allowed."""
-        if not self.cfg.directions or self.weak.get(track.name, 0) < self.cfg.stall_rounds:
-            return False
-        return self.cfg.max_redirects is None or self.redirects < self.cfg.max_redirects
+        """Whether the track has had its weak rounds in a row."""
+        return self.weak.get(track.name, 0) >= self.cfg.stall_rounds
 
-    def should_redirect(self, track):
-        """Whether a stalled track changes its direction now. It finishes a branch or a combination first."""
-        return self.stalled(track) and track.pair is None and not self.in_speculative(track.name)
+    def leads(self, track, tracks):
+        """Whether the track's best is among the K best of the run. The first name wins a tie."""
+
+        def ahead(other):
+            a, b = other.best.score, track.best.score
+            return better(self.metric, a, b) or (a == b and other.name < track.name)
+
+        return sum(ahead(other) for other in tracks.values() if other is not track) < self.cfg.k
+
+    def turn(self, track, tracks, optimizing=()):
+        """What the track does next: EXPLORE, OPTIMIZE or REDIRECT.
+
+        A stalled track first finishes its branch or combination. `optimizing` holds the versions that
+        unfinished optimize rounds started from: one version is never optimized twice at the same time.
+        """
+        again = self.optimized.get(track.name)
+        if again is None:
+            if not self.stalled(track) or track.pair is not None or self.in_speculative(track.name):
+                return EXPLORE
+            again = self.leads(track, tracks)
+        # Without a saved session there is no agent to go on with.
+        if again and track.best.session and track.best.artifact not in optimizing:
+            return OPTIMIZE
+        return REDIRECT if len(tracks) > 1 else EXPLORE
 
     def frontier(self, track, others):
         """The best candidates of other tracks that beat this track's own, one per artifact, best first."""
@@ -175,46 +196,48 @@ class AdaptivePolicy:
         return chosen
 
     def mark_redirected(self, track):
-        """Count a completed or attempted redirection. The track starts counting weak rounds again."""
-        self.redirects += 1
+        """Note a completed or attempted redirection. The track explores and counts weak rounds again."""
         self.weak[track.name] = 0
         self.speculative[track.name] = None
+        self.optimized.pop(track.name, None)
 
-    def note_adoption(self, track):
-        """An imported candidate became the track's best, so its branch and its weak rounds are over."""
-        self.speculative[track.name] = None
-        self.weak[track.name] = 0
-
-    def record_attempt(
-        self, track, candidate, parent, reference, base, cost, local_gain, leads, cut_off=False
-    ):
+    def record_attempt(self, track, candidate, parent, reference, base, cost, local_gain, leads):
         """Measure a round and update everything that follows from it. Returns what the round was worth.
 
         `base` is the candidate the gain is measured from, and `leads` says whether the result is the best
         of the run. A round that the provider broke is not measured, and the result is then None.
         """
-        name = track.name
+        name, optimize = track.name, candidate.kind == OPTIMIZE
         self.last_attempt[name] = candidate
         self.parents[candidate.id] = parent.id
         worth = None
-        if candidate.status != "provider_error" or cut_off:
+        if candidate.status != "provider_error":
             gain, first = candidate.gain, base.parent is None
             improved = better(self.metric, candidate.score, base.score)
             worth = self.measure(gain, cost, improved, first, leads)
             reward, decay = self.reward(gain, cost, improved, first), self.cfg.reward_decay
             self.rewards[name] = decay * self.rewards.get(name, reward) + (1.0 - decay) * reward
-            self.weak[name] = self.weak.get(name, 0) + 1 if worth == WEAK else 0
+            if not optimize:
+                self.weak[name] = self.weak.get(name, 0) + 1 if worth == WEAK else 0
             if improved and not first:
                 self.gains.append(gain)
                 self.rates.append(gain / max(cost, 1))
                 if worth == BREAKTHROUGH or (worth == ORDINARY and reference is None):
                     self.ideas.append(Idea(candidate, gain, cost))
-            if worth != ORDINARY:
+            # A weak optimize round leads to a new direction, so the track needs no offers now.
+            if worth == BREAKTHROUGH or (worth == WEAK and not optimize):
                 self.signals.append((worth, candidate))
-        self.branch(track, candidate, parent, reference, local_gain, cut_off)
+        if optimize:
+            self.optimized[name] = local_gain
+            if not local_gain and self.cfg.tracks() == 1:
+                # A single track has no other direction to take. It explores again.
+                self.mark_redirected(track)
+        else:
+            self.optimized.pop(name, None)
+            self.branch(track, candidate, parent, reference, local_gain)
         return worth
 
-    def branch(self, track, candidate, parent, reference, local_gain, cut_off):
+    def branch(self, track, candidate, parent, reference, local_gain):
         """Open, continue or close the grace branch of a round that did not beat the track's best."""
         name = track.name
         if local_gain:
@@ -247,7 +270,7 @@ class AdaptivePolicy:
 
         if self.cfg.speculative_grace > 0 and edited:
             ratio = changed_line_ratio(parent.artifact, candidate.artifact)
-            if cut_off or ratio >= self.cfg.speculative_edit_ratio:
+            if ratio >= self.cfg.speculative_edit_ratio:
                 self.speculative[name] = SpeculativeBranch(
                     candidate=candidate,
                     remaining=self.cfg.speculative_grace,
@@ -256,41 +279,29 @@ class AdaptivePolicy:
                 )
 
     def select(self, track):
-        """Choose (parent, reference, note, owners, branch) for the track's next worker round."""
+        """Choose (parent, reference, note, owners, branch) for the track's next explore round."""
         branch = self.speculative.get(track.name)
         if branch is not None:
             return branch.candidate, None, None, None, branch
         parent, ref, note, owners = base_select(track)
         return parent, ref, note, owners, None
 
+    def exchanges(self, tracks):
+        """The exchanges that the last round calls for. Each is named after the round that caused it.
 
-class Progress:
-    """Exchanges when the measure asks for one, in place of a clock.
-
-    A track whose round was weak is offered the ideas it has not seen, unless it is about to change its
-    direction. A breakthrough is offered to every other track. An event is named after the round that
-    caused it.
-    """
-
-    offset = 0
-
-    def __init__(self, policy):
-        self.policy = policy
-
-    def runs(self, track):
-        return True
-
-    def cross(self, tokens, tracks):
-        policy, events = self.policy, []
-        signals, policy.signals = policy.signals, []
+        A track whose round was weak is offered the ideas it has not seen, unless it is about to optimize or
+        to change its direction. A breakthrough is offered to every other track.
+        """
+        events = []
+        signals, self.signals = self.signals, []
         for trigger, candidate in signals:
             author = tracks[candidate.author]
             if trigger == BREAKTHROUGH:
                 receivers = [track for track in tracks.values() if track is not author]
-                ideas = [idea for idea in policy.ideas if idea.candidate is candidate]
+                ideas = [idea for idea in self.ideas if idea.candidate is candidate]
             else:
-                receivers, ideas = [] if policy.stalled(author) else [author], policy.ideas
-            batches = {t.name: policy.unseen(t, ideas) for t in receivers if t.round < policy.cfg.rounds}
+                receivers, ideas = [] if self.stalled(author) else [author], self.ideas
+            batches = {t.name: self.unseen(t, ideas) for t in receivers}
             batches = {name: batch for name, batch in batches.items() if batch}
             if batches:
                 events.append(dict(time=candidate.id, trigger=trigger, batches=batches))

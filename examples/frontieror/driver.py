@@ -1,4 +1,4 @@
-"""Trusted driver for the FrontierOR tasks of the paper (github.com/Minw913/FrontierOR).
+"""Trusted driver for the FrontierOR tasks (github.com/Minw913/FrontierOR).
 
 The candidate is a Python program with NumPy. It runs in the sandbox, once per instance. The
 benchmark's own checker decides whether the solution is feasible and its objective is true. The

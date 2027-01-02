@@ -5,9 +5,9 @@ For a change, open only the relevant specification and nearby code or tests.
 | Change | Read |
 |---|---|
 | Package layout, run lifecycle | docs/architecture.md |
-| Directions, parent selection, exchanges | docs/spec/search.md |
+| Directions, rounds, switches, exchanges | docs/spec/search.md |
 | Evaluator, isolation, replay, accounting | docs/spec/runtime.md |
-| Model calls, context size, profiles | docs/spec/model-calls.md and the affected prompt in src/prismcore/prompts |
+| Model calls, prompts, sessions | docs/spec/model-calls.md and the affected prompt in src/prismcore/prompts |
 | Verification | docs/spec/acceptance.md and the relevant file in tests/fixtures |
 
 - Keep changes focused. Avoid unrelated refactors.

@@ -5,14 +5,14 @@ An adapter for the performance take-home at [github.com/anthropics/original_perf
 ```sh
 git clone https://github.com/anthropics/original_performance_takehome /path/to/checkout
 export KERNEL_TAKEHOME=/path/to/checkout
-prismcore run runs/kernel --task examples/kernel/task.json --profile solo --rounds 1
+prismcore run runs/kernel --task examples/kernel/task.json --profile solo --tokens 200
 ```
 
 The adapter was checked against revision `5452f74bd977807ac2e74f3d29432b9df6f25197`. The task records the SHA-256 of the checkout's `problem.py` and `tests/frozen_problem.py`, so a run made with one checkout cannot be resumed or audited against another.
 
 ## What is scored
 
-The candidate is `perf_takehome.py`, the Python file that builds the kernel. A worker gets it in its workspace with `problem.py` and `tests/`, as in the take-home, and with `score.py`, which checks one random input and prints the cycle count. The tuning script uses it.
+The candidate is `perf_takehome.py`, the Python file that builds the kernel. A worker gets it in its workspace with `problem.py` and `tests/`, as in the take-home, and with `score.py`, which checks one random input and prints the cycle count. Agents score their work with it.
 
 | Step | Where | What happens |
 |---|---|---|

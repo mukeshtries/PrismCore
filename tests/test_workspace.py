@@ -6,7 +6,6 @@ import threading
 import unittest
 from pathlib import Path
 
-from prismcore.config import Config
 from prismcore.evaluation.scoring import Result
 from prismcore.evaluation.task import Task
 from prismcore.providers.base import Reply
@@ -14,7 +13,7 @@ from prismcore.providers.scripted import Scripted
 from prismcore.runtime import access
 from prismcore.runtime.engine import Run, audit
 from prismtrace.storage import Store
-from tests.support import attempts, decisions, edit, offline, records, reply, workspaces
+from tests.support import attempts, decisions, edit, offline, records, reply, rounds, workspaces
 
 MARK = re.compile(r"MARK<([\d.]+):\d+>")
 NAME = "solution.txt"
@@ -57,24 +56,33 @@ def marked(req, work, cancel):
         return reply(decisions(actions, "carry the other track's signatures over"), 20)
 
 
+def uneven(req, work, cancel):
+    """Like `marked`, but every second round of a track gains nothing, so the track looks at other ideas."""
+    done = marked(req, work, cancel)
+    if req.role == "worker" and req.round % 2 == 0:
+        value, *rest = (work / NAME).read_text().splitlines()
+        text = "\n".join([str(float(value) + 50), *rest]) + "\n"
+        return edit(req, work, text)
+    return done
+
+
 class Workspaces(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
 
-    def start(self, cfg, script, job, name="case", **args):
-        return Run(self.root / name, cfg, job, Scripted(cfg.seed, script), scorer=Lines(), **args).execute()
+    def start(self, cfg, script, job, name="case", number=10**6, **args):
+        """Run until the budget is spent, or until every track has had this many rounds."""
+        args = dict(scorer=Lines()) | args
+        with rounds(number):
+            return Run(self.root / name, cfg, job, Scripted(cfg.seed, script), **args).execute()
 
-    def test_reference_run_on_a_token_budget_keeps_tracks_isolated(self):
-        cfg = Config.profile("reference", tokens=20_000)
-        self.assertEqual(
-            (cfg.record()["rounds"], cfg.record()["evaluations"], cfg.ordered), (None, None, False)
-        )
-        report = self.start(cfg, marked, task())
+    def test_a_run_keeps_its_tracks_isolated(self):
+        cfg = offline(tokens=30_000, ordered=False, stall_rounds=99)
+        report = self.start(cfg, uneven, task())
         self.assertEqual(report["stop"], "tokens")
-        self.assertEqual(report["milestones"], [10, 20, 25, 30, 40, 50, 60, 70, 75, 80, 90])
-        self.assertEqual(len(report["actors"]), 4 + 9)
+        self.assertEqual(len(report["actors"]), 5 + 9)
         self.assertGreater(min(row["calls"] for name, row in report["actors"].items() if "." in name), 11)
         self.assertEqual(report, audit(self.root / "case"))
 
@@ -108,23 +116,19 @@ class Workspaces(unittest.TestCase):
         self.assertTrue(all(count > 20 for count in accepted.values()), accepted)
         self.assertEqual(len(allowed), 9)
 
-    def test_large_candidates_pass_through_a_four_offer_migration(self):
-        report = self.start(Config.profile("reference", tokens=12_000), marked, task(padding=110_000))
+    def test_large_candidates_pass_through_an_exchange(self):
+        report = self.start(offline(tokens=12_000, stall_rounds=99), uneven, task(padding=110_000))
         self.assertEqual(report["stop"], "tokens")
-        self.assertIn(50, report["milestones"])
         store = Store(self.root / "case")
-        half = [call for call in workspaces(store, "receiver") if call["milestone"] == 50]
-        self.assertEqual(len(half), 9)
-        for call in half:
+        calls = workspaces(store, "receiver")
+        self.assertTrue(calls)
+        for call in calls:
             offers = [path for path in call["files"] if path.startswith("offers/") and path.endswith(NAME)]
-            self.assertEqual(len(offers), 4)
+            self.assertTrue(offers)
             self.assertTrue(all(len(call["files"][path].encode()) > 100_000 for path in offers))
             self.assertGreater(len(call["files"][f"best/{NAME}"].encode()), 100_000)
             # The prompt names the files. It does not carry them.
             self.assertLess(len(call["prompt"]), 5_000)
-        taken = [d for d in report["decisions"] if d["time"] == 50]
-        self.assertEqual({d["status"] for d in taken}, {"combine"})
-        self.assertEqual(sum(a["action"] != "ignore" for d in taken for a in d["actions"]), 9)
         combined = [call for call in workspaces(store) if call["reference"]]
         self.assertTrue(combined)
         for call in combined:
@@ -148,13 +152,15 @@ class Workspaces(unittest.TestCase):
         ]
 
         def script(req, work, cancel):
+            if req.role != "worker":
+                return None
             if req.round > 1:
                 return edit(req, work, "41\n")
             (work / NAME).write_text("42\n")
             body = {"summary": "A summary\nover two lines", "change": change}
             return Reply(body, turns=[], events=events, workspace=str(work))
 
-        report = self.start(Config.profile("solo", rounds=2), script, task())
+        report = self.start(offline("solo"), script, task(), number=2)
         first = report["trace"][0]
         self.assertEqual((first["status"], first["score"]), ("ok", 42.0))
         self.assertEqual(report["failed_attempts"], 0)
@@ -186,8 +192,8 @@ class Workspaces(unittest.TestCase):
                 release.set()
             return False
 
-        cfg = offline(k=2, depth=1, rounds=3, schedule="off", ordered=False)
-        report = self.start(cfg, script, task(), pause_when=progress)
+        cfg = offline(k=2, depth=1, ordered=False)
+        report = self.start(cfg, script, task(), number=3, pause_when=progress)
         self.assertEqual(timed_out, [False])
         order = [row["id"] for row in report["trace"]]
         self.assertEqual(order[:3], ["2:1", "2:2", "2:3"])
@@ -211,11 +217,8 @@ class Workspaces(unittest.TestCase):
             return marked(req, work, cancel)
 
         # One agent call at a time, and two evaluations. An evaluation in flight takes no agent slot.
-        cfg = offline(
-            k=2, depth=1, rounds=3, schedule="off", ordered=False, parallel=1, evaluation_parallel=2
-        )
-        run = Run(self.root / "case", cfg, task(), Scripted(script=script), scorer=Slow())
-        report = run.execute()
+        cfg = offline(k=2, depth=1, ordered=False, parallel=1, evaluation_parallel=2)
+        report = self.start(cfg, script, task(), number=3, scorer=Slow())
         # Track 2 reached its third call while track 1's first candidate was still being scored.
         self.assertLess(seen.index(("2", 3)), seen.index(("1", 2)))
         self.assertTrue(release.is_set())
@@ -228,6 +231,8 @@ class Workspaces(unittest.TestCase):
         outside.write_text("0\n")
 
         def script(req, work, cancel):
+            if req.role != "worker":
+                return None
             file = work / NAME
             if req.round == 1:
                 file.unlink()
@@ -246,21 +251,22 @@ class Workspaces(unittest.TestCase):
                 return Reply(error="process failed", turns=[{"input": 5, "output": 5}])
             return reply({"summary": "\n", "change": None})
 
-        report = self.start(Config.profile("solo", rounds=7), script, job)
+        report = self.start(offline("solo", stall_rounds=99), script, job, number=7)
         reasons = [
             ("protocol_error", f"{NAME} was missing when the call ended"),
             ("protocol_error", f"{NAME} is 50 bytes, over the task's limit of 20"),
             ("protocol_error", f"{NAME} was not UTF-8 text when the call ended"),
             ("protocol_error", f"{NAME} was not a regular file inside the workspace when the call ended"),
-            ("ok", ""),
+            # The agent gave no summary, so the next one reads why.
+            ("ok", "process failed"),
             ("provider_error", f"process failed, and {NAME} was left unchanged"),
             ("ok", ""),
         ]
         self.assertEqual([row["status"] for row in report["trace"]], [status for status, _ in reasons])
         self.assertEqual(report["trace"][4]["score"], 0.5)
         self.assertEqual(report["failed_attempts"], 5)
-        # Initial candidate, the rescued candidate and the final check. Failed attempts cost none.
-        self.assertEqual((report["instance_evaluations"], report["cache_hits"]), (3, 1))
+        # Initial candidate and the rescued candidate. Failed attempts cost none.
+        self.assertEqual((report["instance_evaluations"], report["cache_hits"]), (2, 1))
         calls = workspaces(Store(self.root / "case"))
         # Every attempt, with its reason, is in the next round's workspace. There is no window.
         for number, call in enumerate(calls):
@@ -281,6 +287,8 @@ class Workspaces(unittest.TestCase):
             ]
 
         def script(req, work, cancel, observed=True):
+            if req.role != "worker":
+                return None
             done = edit(req, work, f"{10 - req.round}\n")
             if observed and req.round == 1:
                 done.workspace = str(work)
@@ -292,11 +300,11 @@ class Workspaces(unittest.TestCase):
                 ]
             return done
 
-        cfg = Config.profile("solo", rounds=2)
+        cfg = offline("solo", tokens=300)
         report = self.start(cfg, script, task())
         plain = self.start(cfg, lambda r, w, c: script(r, w, c, observed=False), task(), name="plain")
         findings = report["access_audit"]
-        self.assertEqual([f["call"] for f in findings], ["1-1"] * 4)
+        self.assertEqual([f["call"] for f in findings], ["1-2"] * 4)
         self.assertEqual(
             [f["evidence"] for f in findings],
             [
@@ -320,7 +328,7 @@ class Workspaces(unittest.TestCase):
             "instance_evaluations",
         ):
             self.assertEqual(report[name], plain[name], name)
-        self.assertEqual(report["stop"], "rounds")
+        self.assertEqual(report["stop"], "tokens")
         self.assertFalse(report["evaluator_tampered"])
         self.assertEqual(plain["access_audit"], [])
         # The audit is repeated on replay and gives the same findings.
@@ -347,13 +355,13 @@ class Workspaces(unittest.TestCase):
     def test_pause_resume_and_fork_with_workspaces(self):
         from prismcore.runtime.engine import fork
 
-        cfg = offline(k=2, depth=2, rounds=4, schedule="rounds", levels={1: [1, 2]})
-        whole = self.start(cfg, marked, task(), name="whole")
-        first = self.start(cfg, marked, task(), pause_when=lambda s: s.calls["receiver"] >= 4)
+        cfg = offline(k=2, depth=2, stall_rounds=99, tokens=6000, parallel=1, explore_weight=100)
+        whole = self.start(cfg, uneven, task(), name="whole")
+        first = self.start(cfg, uneven, task(), pause_when=lambda s: s.calls["receiver"] >= 2)
         self.assertEqual(first["stop"], "paused")
-        provider = Scripted(cfg.seed, marked)
+        provider = Scripted(cfg.seed, uneven)
         resumed = Run.resume(self.root / "case", provider=provider, scorer=Lines()).execute()
-        for name in ("calls", "winner", "decisions", "usage", "adoptions", "instance_evaluations"):
+        for name in ("calls", "winner", "decisions", "usage", "instance_evaluations"):
             self.assertEqual(resumed[name], whole[name], name)
 
         def attempts_of(report):
@@ -364,10 +372,10 @@ class Workspaces(unittest.TestCase):
         self.assertEqual(attempts_of(resumed), attempts_of(whole))
         self.assertEqual(resumed, audit(self.root / "case"))
         # A fork starts from the parent's candidates: its first workspaces hold the parent's attempts.
-        fork(self.root / "case", self.root / "fork", rounds=5, schedule="off")
+        fork(self.root / "case", self.root / "fork", tokens=400)
         child = Run.resume(self.root / "fork", provider=provider, scorer=Lines()).execute()
-        self.assertEqual(child["calls"]["worker"], 4)
-        self.assertEqual(child["inherited"]["calls"]["worker"], 16)
+        self.assertEqual(child["stop"], "tokens")
+        self.assertEqual(child["inherited"]["calls"]["worker"], resumed["calls"]["worker"])
         last = workspaces(Store(self.root / "fork"))[-1]
         self.assertGreaterEqual(len(attempts(last["files"]["context/attempts.jsonl"])), 4)
         self.assertEqual(child, audit(self.root / "fork"))

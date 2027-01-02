@@ -14,7 +14,6 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from prismcore.config import Config
 from prismcore.evaluation.scoring import Result, Scorer
 from prismcore.evaluation.task import Task, demo
 from prismcore.providers.base import Reply
@@ -23,9 +22,9 @@ from prismcore.runtime.engine import METHODS, Run, audit, fork, replay, source
 from prismtrace import stages, trace
 from prismtrace.cli import main as prismtrace
 from prismtrace.storage import Store
-from tests.support import decisions, edit, live, offline, reply
-from tests.test_failures import planned
-from tests.test_workspace import Lines, marked, task
+from tests.support import decisions, edit, live, offline, reply, rounds
+from tests.test_failures import one_round, planned
+from tests.test_workspace import Lines, task, uneven
 
 ROOT = Path(__file__).parents[1]
 NAMES = set(stages.STAGES)
@@ -58,10 +57,10 @@ class Numbers:
 
 
 def small(req, work, cancel):
-    """Two tracks, three rounds, one exchange. The numbers in Stages.test_by_hand follow from this."""
+    """Two tracks and four rounds. Track 1 has an idea in rounds 2 and 3, and track 2 is offered both. The
+    numbers in Stages.test_by_hand follow from this."""
     if req.role == "receiver":
-        slot, action = ("2", "ignore") if req.actor == "1" else ("1", "combine")
-        return reply(decisions({slot: action}), 20)
+        return reply(decisions({"1": "ignore" if req.round == 3 else "combine"}), 20)
     if req.role != "worker":
         return None
     turn = req.actor, req.round
@@ -80,15 +79,16 @@ def small(req, work, cancel):
             (work / req.artifact).write_text(text)
             time.sleep(0.4)
         return Reply(error="dropped", fault="transient", refused=True, duration=0.01)
-    if turn == ("1", 2):
+    if turn == ("2", 2):
         turns = [
             dict(input=40, output=20, reasoning_subset=15, model_call=True),
             dict(input=30, output=10, reasoning_subset=5, model_call=True),
         ]
         return Reply(dict(summary="no edit", change=""), turns)
-    if turn == ("1", 3):
+    if turn == ("1", 4):
         return Reply(error="invalid request", fault="request", refused=True, duration=0.01)
-    return edit(req, work, "85\na\nb\nc\n" if req.round == 2 else "70\na\nb\n")
+    texts = {("1", 2): "88\na\nb\nc\n", ("1", 3): "87\na\nb\nc\n", ("2", 3): "85\na\nb\nc\n"}
+    return edit(req, work, texts.get(turn, "70\na\nb\n"))
 
 
 class Case(unittest.TestCase):
@@ -105,26 +105,33 @@ class Case(unittest.TestCase):
 class Stages(Case):
     def start(self, **settings):
         job = Task("Lower it.", "100\na\nb\n", "min", [0, 1], ["held out"], repeats=3, artifact="n.txt")
-        cfg = offline(k=2, depth=1, rounds=3, schedule="rounds", levels={1: [1]}, **settings)
-        report = Run(self.path, cfg, job, Scripted(script=small), scorer=Numbers()).execute()
+        # One call at a time, in turns. The budget is what these rounds cost, so the run ends with them.
+        grace = dict(speculative_grace=0, combine_grace=0, stall_rounds=99)
+        cfg = offline(k=2, depth=1, tokens=900, parallel=1, explore_weight=100, **grace, **settings)
+        with rounds(4):
+            report = Run(self.path, cfg, job, Scripted(script=small), scorer=Numbers()).execute()
         self.assertEqual(report, audit(self.path))
         self.files = load(self.path)
         return report
 
     def test_by_hand(self):
         self.start()
-        self.assertEqual({(f["stop"], f["metric"]) for f in self.files.values()}, {("rounds", "min")})
+        self.assertEqual({(f["stop"], f["metric"]) for f in self.files.values()}, {("tokens", "min")})
+        # The analysis costs 60, the root 100, a round 100 and a decision 20.
         self.assertEqual(
             self.rows("worker_rounds", "id", "call", "try", "tokens", "parent", "reference", "score"),
             [
-                ("1:1", "1-2", 1, 200, "initial", None, 90),
-                ("2:1", "1-3", 2, 300, "initial", None, 80),
-                ("1:2", "1-7", 1, 540, "1:1", None, 90),
-                ("2:2", "1-8", 1, 540, "2:1", "1:1", 85),
-                ("1:3", "1-9", 1, 540, "1:1", None, None),
-                ("2:3", "1-10", 1, 640, "2:1", None, 70),
+                ("1:1", "1-3", 1, 260, "initial", None, 90),
+                ("2:1", "1-4", 2, 360, "initial", None, 80),
+                ("1:2", "1-6", 1, 460, "1:1", None, 88),
+                ("2:2", "1-7", 1, 560, "2:1", None, 80),
+                ("1:3", "1-8", 1, 660, "1:2", None, 87),
+                ("2:3", "1-10", 1, 780, "2:1", None, 85),
+                ("1:4", "1-11", 1, 780, "1:3", None, None),
+                ("2:4", "1-13", 1, 900, "2:1", "1:3", 70),
             ],
         )
+        self.assertEqual({row["kind"] for row in self.files["worker_rounds"]["records"]}, {"explore"})
         self.assertEqual(
             self.rows(
                 "worker_rounds",
@@ -134,7 +141,9 @@ class Stages(Case):
             [
                 (-10, 2, 1, False, None, True, True, True, 1),
                 (-20, 1, 1, False, None, True, True, True, 3),
-                (0, 0, 0, True, "1:1", False, False, False, 0),
+                (-2, 1, 1, False, None, True, True, False, 1),
+                (0, 0, 0, True, "2:1", False, False, False, 0),
+                (-1, 1, 1, False, None, True, True, False, 1),
                 (5, 2, 1, False, None, False, False, False, 1),
                 # Nothing was scored, so nothing is known about the edit.
                 (None, None, None, None, None, None, False, False, 0),
@@ -148,37 +157,48 @@ class Stages(Case):
                 *("track", "attempts", "improvements", "last_improved_round", "best", "best_score"),
                 records="tracks",
             ),
-            [("1", 3, 1, 1, "1:1", 90), ("2", 3, 2, 3, "2:3", 70)],
+            [("1", 4, 3, 3, "1:3", 87), ("2", 4, 2, 4, "2:4", 70)],
         )
-        (pair,) = self.files["directions"]["similarity"]
-        self.assertEqual((pair["milestone"], pair["tokens"], pair["call"]), (1, 300, "1-3"))
-        self.assertEqual((pair["candidates"], pair["scores"]), (["1:1", "2:1"], [90, 80]))
-        # 90 a b c and 80 a b share two of their seven lines, counted from both sides.
-        self.assertAlmostEqual(pair["lines_in_common"], 4 / 7)
+        # One row for each exchange. Both were caused by a weak round of track 2.
+        pairs = self.files["directions"]["similarity"]
+        self.assertEqual(
+            [(pair["milestone"], pair["tokens"], pair["call"]) for pair in pairs],
+            [("2:2", 560, "1-7"), ("2:3", 780, "1-10")],
+        )
+        self.assertEqual(
+            [(pair["candidates"], pair["scores"]) for pair in pairs],
+            [(["1:2", "2:1"], [88, 80]), (["1:3", "2:1"], [87, 80])],
+        )
+        # 88 a b c and 80 a b share two of their seven lines, counted from both sides.
+        self.assertAlmostEqual(pairs[0]["lines_in_common"], 4 / 7)
 
         self.assertEqual(
             self.rows("worker_behaviour", "call", "try", "fault", "completed", "command_count", "tokens"),
             [
-                ("1-2", 1, None, True, 1, 200),
-                ("1-3", 1, "transient", False, 0, 200),
-                ("1-3", 2, None, True, 0, 300),
-                ("1-7", 1, None, True, 0, 440),
-                ("1-8", 1, None, True, 0, 540),
-                ("1-9", 1, "request", False, 0, 540),
-                ("1-10", 1, None, True, 0, 640),
+                ("1-3", 1, None, True, 1, 260),
+                ("1-4", 1, "transient", False, 0, 260),
+                ("1-4", 2, None, True, 0, 360),
+                ("1-6", 1, None, True, 0, 460),
+                ("1-7", 1, None, True, 0, 560),
+                ("1-8", 1, None, True, 0, 660),
+                ("1-10", 1, None, True, 0, 780),
+                ("1-11", 1, "request", False, 0, 780),
+                ("1-13", 1, None, True, 0, 900),
             ],
         )
         self.assertEqual(
             self.rows("worker_behaviour", "call", "try", "input_tokens", "thinking_tokens"),
             [
                 # Only 1-7 reports thinking. The two failed tries report no usage at all.
-                ("1-2", 1, 50, None),
-                ("1-3", 1, None, None),
-                ("1-3", 2, 50, None),
+                ("1-3", 1, 50, None),
+                ("1-4", 1, None, None),
+                ("1-4", 2, 50, None),
+                ("1-6", 1, 50, None),
                 ("1-7", 1, 70, 20),
                 ("1-8", 1, 50, None),
-                ("1-9", 1, None, None),
                 ("1-10", 1, 50, None),
+                ("1-11", 1, None, None),
+                ("1-13", 1, 50, None),
             ],
         )
         first = self.files["worker_behaviour"]["records"][0]
@@ -195,25 +215,27 @@ class Stages(Case):
                 ("2", 1, "initial", 1, 0),
                 ("1", 2, "1:1", 1, 0),
                 ("2", 2, "2:1", 1, 0),
-                ("1", 3, "1:1", 2, 1),
+                ("1", 3, "1:2", 1, 0),
                 ("2", 3, "2:1", 2, 1),
+                ("1", 4, "1:3", 1, 0),
+                ("2", 4, "2:1", 3, 2),
             ],
         )
 
         self.assertEqual(
             self.rows(
                 "exchanges",
-                *("track", "call", "tokens", "action", "own_score", "offer_score", "own_after"),
+                *("track", "call", "tokens", "action", "own_score", "offer_score"),
                 *("next", "next_score", "combine_change_from_own", "combine_change_from_offer"),
             ),
             [
-                ("1", "1-5", 320, "ignore", 90, 80, "1:1", "1:2", 90, None, None),
-                ("2", "1-6", 340, "combine", 80, 90, "2:1", "2:2", 85, 5, -5),
+                ("2", "1-9", 680, "ignore", 80, 88, "2:3", 85, None, None),
+                ("2", "1-12", 800, "combine", 80, 87, "2:4", 70, -10, -17),
             ],
         )
         self.assertEqual(
             self.rows("exchanges", "slot", "reason", "note", "offered_before"),
-            [("2", "fit", None, False), ("1", "fit", "use the other approach", False)],
+            [("1", "fit", None, False), ("1", "fit", "use the other approach", False)],
         )
         self.assertEqual(self.files["exchanges"]["unserved"], [])
 
@@ -222,7 +244,7 @@ class Stages(Case):
         self.assertEqual(scored["final_scores"], [70, 71, 73])
         self.assertEqual(
             self.rows("evaluator", "instance", "scored", "lowest", "highest", records="instances"),
-            [(0, 6, 70, 100), (1, 6, 71, 101)],
+            [(0, 8, 70, 100), (1, 8, 71, 101)],
         )
         for row in scored["records"]:
             # A cached result was not scored again, so it has no times.
@@ -234,11 +256,11 @@ class Stages(Case):
         spent = self.files["budget"]
         self.assertEqual(
             {role: (row["calls"], row["tokens"]) for role, row in spent["roles"].items()},
-            dict(root=(1, 100), worker=(7, 500), receiver=(2, 40)),
+            dict(recon=(1, 60), root=(1, 100), worker=(9, 700), receiver=(2, 40)),
         )
-        self.assertEqual({k: v["tokens"] for k, v in spent["tracks"].items()}, {"1": 220, "2": 320})
-        self.assertEqual([row["id"] for row in spent["improvements"]], ["1:1", "2:1", "2:3"])
-        self.assertEqual((spent["total"]["tokens"], spent["tokens_since_last_improvement"]), (640, 0))
+        self.assertEqual({k: v["tokens"] for k, v in spent["tracks"].items()}, {"1": 300, "2": 440})
+        self.assertEqual([row["id"] for row in spent["improvements"]], ["1:1", "2:1", "2:4"])
+        self.assertEqual((spent["total"]["tokens"], spent["tokens_since_last_improvement"]), (900, 0))
         self.assertIsNone(spent["total"]["cost"])
         # Only 1-7 tells its model calls apart. Every other try reported a total or nothing.
         self.assertEqual(
@@ -253,13 +275,13 @@ class Stages(Case):
 
     def test_versions(self):
         self.start()
-        found = [row for row in versions(self.path) if row[0] == "1-3"]
+        found = [row for row in versions(self.path) if row[0] == "1-4"]
         # 99 was replaced before the round ended, and 98 by the retry.
         self.assertEqual(
-            found, [("1-3", 1, "99\na\nb\n"), ("1-3", 1, "98\na\nb\n"), ("1-3", 2, "80\na\nb\n")]
+            found, [("1-4", 1, "99\na\nb\n"), ("1-4", 1, "98\na\nb\n"), ("1-4", 2, "80\na\nb\n")]
         )
-        self.assertEqual(versions(self.path, "scratch"), [("1-3", 1, "lower the number\n")])
-        tries = [row for row in self.files["worker_behaviour"]["records"] if row["call"] == "1-3"]
+        self.assertEqual(versions(self.path, "scratch"), [("1-4", 1, "lower the number\n")])
+        tries = [row for row in self.files["worker_behaviour"]["records"] if row["call"] == "1-4"]
         self.assertEqual([row["version_counts"]["scratch"] for row in tries], [1, 0])
         self.assertEqual([list(row["final_files"]) for row in tries], [["notes.md"]] * 2)
 
@@ -281,12 +303,24 @@ class Stages(Case):
         self.assertIsNone(scored["noise"])
 
     def test_agrees_with_the_run_on_a_long_unordered_search(self):
-        cfg = Config.profile("reference", tokens=20_000)
-        report = Run(self.path, cfg, task(), Scripted(cfg.seed, marked), scorer=Lines()).execute()
+        cfg = offline(tokens=40_000, ordered=False)
+        report = Run(self.path, cfg, task(), Scripted(cfg.seed, uneven), scorer=Lines()).execute()
+        self.assertTrue(report["redirections"] and report["decisions"])
+        self.assertEqual({row["kind"] for row in report["trace"]}, {"explore", "optimize"})
         self.files = load(self.path)
         state = replay(Store(self.path))
-        names = "id", "parent", "reference", "score", "status", "tokens", "improved_run", "improved_track"
-        fields = "id", "parent", "reference", "score", "status", "tokens", "global", "local"
+        names = (
+            "id",
+            "kind",
+            "parent",
+            "reference",
+            "score",
+            "status",
+            "tokens",
+            "improved_run",
+            "improved_track",
+        )
+        fields = "id", "kind", "parent", "reference", "score", "status", "tokens", "global", "local"
         self.assertEqual(
             self.rows("worker_rounds", *names), [tuple(row[f] for f in fields) for row in report["trace"]]
         )
@@ -351,7 +385,10 @@ class Stages(Case):
                 return ans
             if req.role != "worker":
                 return None
-            turn = req.actor, req.round
+            # Both tracks have an idea in round 2. Round 3 gains nothing, so each one is offered the other's.
+            turn = req.actor, req.round - 1
+            if req.round == 1:
+                return edit(req, work, f"{96 - int(req.actor)}\n")
             if turn == ("1", 1):
                 code = "\n".join(
                     [
@@ -385,9 +422,9 @@ class Stages(Case):
                     ]
                 )
                 return edit(req, work, code + "\n")
-            if turn == ("1", 2):
-                # Combine round: each of the two tracks keeps its own family, so the parent is 1:1 (score 90)
-                # and the reference is 2:1 (score 80). Keep all 3 ref lines.
+            if turn == ("1", 3):
+                # Combine round: each of the two tracks keeps its own family, so the parent is 1:2 (score 90)
+                # and the reference is 2:2 (score 80). Keep all 3 ref lines.
                 code = "\n".join(
                     [
                         "70",
@@ -398,7 +435,7 @@ class Stages(Case):
                     ]
                 )
                 return edit(req, work, code + "\n")
-            if turn == ("2", 2):
+            if turn == ("2", 3):
                 # Combine round: keep only 1 ref line -> retained_material should be False.
                 code = "\n".join(
                     [
@@ -408,13 +445,14 @@ class Stages(Case):
                     ]
                 )
                 return edit(req, work, code + "\n")
-            if turn == ("1", 3):
+            if turn == ("1", 4):
                 return edit(req, work, "CRASH\n")
             return edit(req, work, (work / req.artifact).read_text())
 
         job = Task("Lower it.", "100\nbase_line_kept_in_all_versions = 0\n", "min", [0], artifact="kernel.py")
-        cfg = offline(k=2, depth=1, rounds=3, schedule="rounds", levels={1: [1]})
-        report = Run(self.path, cfg, job, Scripted(script=script), scorer=DetailedScorer()).execute()
+        cfg = offline(k=2, depth=1, speculative_grace=0, combine_grace=0, stall_rounds=99)
+        with rounds(5):
+            report = Run(self.path, cfg, job, Scripted(script=script), scorer=DetailedScorer()).execute()
         self.assertEqual(report, audit(self.path))
         self.files = load(self.path)
 
@@ -423,15 +461,15 @@ class Stages(Case):
             row["id"]: (row["outcome"], row["failure_detail"])
             for row in self.files["worker_rounds"]["records"]
         }
-        self.assertEqual(outcomes["1:1"], ("improved_run", None))
-        self.assertEqual(outcomes["2:1"], ("improved_run", None))
         self.assertEqual(outcomes["1:2"], ("improved_run", None))
-        self.assertEqual(outcomes["2:2"], ("regressed", None))
-        self.assertEqual(outcomes["1:3"], ("crash", "scratchpad overflow at address 1536"))
-        self.assertEqual(outcomes["2:3"], ("no_edit", None))
+        self.assertEqual(outcomes["2:2"], ("improved_run", None))
+        self.assertEqual(outcomes["1:4"], ("improved_run", None))
+        self.assertEqual(outcomes["2:4"], ("regressed", None))
+        self.assertEqual(outcomes["1:5"], ("crash", "scratchpad overflow at address 1536"))
+        self.assertEqual(outcomes["2:5"], ("no_edit", None))
 
         # Worker behaviour captures failed command tail and file_edits.
-        first = self.files["worker_behaviour"]["records"][0]
+        first = next(row for row in self.files["worker_behaviour"]["records"] if row["round"] == 2)
         self.assertEqual((first["failed_commands"], first["file_edits"]), (1, 1))
         self.assertEqual(first["last_failed_command"]["exit_code"], 1)
         self.assertIn("AssertionError: wrong output at idx 7", first["last_failed_command"]["output_tail"])
@@ -497,6 +535,8 @@ def child(root, mode):
             return super().score(artifact, instances)
 
     def script(req, work, cancel):
+        if req.role != "worker":
+            return None
         for text in ("[1,0,0]", "[2,0,0]"):
             (work / req.artifact).write_text(text)
             time.sleep(0.4)
@@ -508,9 +548,7 @@ def child(root, mode):
 
     scorer = Stuck(demo())
     scorer.identity = "same"
-    Run(
-        root / "run", Config.profile("solo", rounds=2), demo(), Scripted(script=script), scorer=scorer
-    ).execute()
+    Run(root / "run", offline("solo"), demo(), Scripted(script=script), scorer=scorer).execute()
 
 
 class Kill(Case):
@@ -530,12 +568,14 @@ class Kill(Case):
 
     def resume(self):
         def script(req, work, cancel):
-            return edit(req, work, "[4,0,0]" if req.round == 1 else "[5,0,0]")
+            if req.role == "worker":
+                return edit(req, work, "[4,0,0]" if req.round == 1 else "[5,0,0]")
 
         scorer = Scorer(demo())
         scorer.identity = "same"
-        report = Run.resume(self.path, provider=Scripted(script=script), scorer=scorer).execute()
-        self.assertEqual((report["stop"], report), ("rounds", audit(self.path)))
+        with rounds(2):
+            report = Run.resume(self.path, provider=Scripted(script=script), scorer=scorer).execute()
+        self.assertEqual(report, audit(self.path))
         self.files = load(self.path)
         rows = trace.read(self.path)
         for op in ("begin", "final"):
@@ -548,8 +588,8 @@ class Kill(Case):
         self.resume()
         self.assertEqual(
             versions(self.path),
-            [("1-1", 1, "[1,0,0]"), ("1-1", 1, "[2,0,0]"), ("1-1", 1, "[3,0,0]"), ("1-1", 2, "[4,0,0]")]
-            + [("1-3", 1, "[5,0,0]")],
+            [("1-2", 1, "[1,0,0]"), ("1-2", 1, "[2,0,0]"), ("1-2", 1, "[3,0,0]"), ("1-2", 2, "[4,0,0]")]
+            + [("1-4", 1, "[5,0,0]")],
         )
         self.assertEqual(self.rows("worker_rounds", "id", "try"), [("solo:1", 2), ("solo:2", 1)])
         killed = self.files["worker_behaviour"]["records"][0]
@@ -564,7 +604,7 @@ class Kill(Case):
         )
         rows = {row["evaluation"]: row for row in self.files["evaluator"]["records"]}
         self.assertEqual(len(rows), len(self.files["evaluator"]["records"]))
-        cut = rows["proposal-1-1"]
+        cut = rows["proposal-1-2"]
         self.assertEqual((cut["status"], cut["ended"], cut["seconds"]), ("infrastructure", None, None))
         self.assertIsNotNone(cut["started"])
 
@@ -576,13 +616,15 @@ class Kill(Case):
         killed.setUp()
         self.addCleanup(killed.doCleanups)
         killed.killed("hang", "work")
-        Run.resume(killed.path, provider=planned(killed.root, "hang", "work")).execute()
-        self.assertEqual(versions(killed.path), [("1-1", 1, "[5,0,0]"), ("1-1", 2, "[5,5,2]")])
+        one_round(Run.resume(killed.path, provider=planned(killed.root, "hang", "work")))
+        self.assertEqual(versions(killed.path), [("1-2", 1, "[5,0,0]"), ("1-2", 2, "[5,5,2]")])
 
     def test_pause_and_resume(self):
         started = threading.Event()
 
         def script(req, work, cancel):
+            if req.role != "worker":
+                return None
             if req.round == 2 and not started.is_set():
                 edit(req, work, "[1,1,1]")
                 started.set()
@@ -591,18 +633,19 @@ class Kill(Case):
                 return Reply(error="interrupted", turns=[{"input": 10}])
             return edit(req, work, f"[{req.round},0,0]")
 
-        cfg = Config.profile("solo", rounds=2, grace=0)
-        self.assertEqual(Run(self.path, cfg, demo(), Scripted(script=script)).execute()["stop"], "paused")
+        stopped = Run(self.path, offline("solo", grace=0), demo(), Scripted(script=script)).execute()
+        self.assertEqual(stopped["stop"], "paused")
         self.files = load(self.path)
         self.assertEqual({row["stop"] for row in self.files.values()}, {"paused"})
         self.assertEqual(
-            self.rows("worker_behaviour", "call", "try", "interrupted"), [("1-1", 1, False), ("1-2", 1, True)]
+            self.rows("worker_behaviour", "call", "try", "interrupted"), [("1-2", 1, False), ("1-3", 1, True)]
         )
-        Run.resume(self.path, provider=Scripted(script=script)).execute()
+        with rounds(2):
+            Run.resume(self.path, provider=Scripted(script=script)).execute()
         self.files = load(self.path)
         self.assertEqual(self.rows("worker_rounds", "id", "try"), [("solo:1", 1), ("solo:2", 2)])
         self.assertEqual(
-            versions(self.path), [("1-1", 1, "[1,0,0]"), ("1-2", 1, "[1,1,1]"), ("1-2", 2, "[2,0,0]")]
+            versions(self.path), [("1-2", 1, "[1,0,0]"), ("1-3", 1, "[1,1,1]"), ("1-3", 2, "[2,0,0]")]
         )
 
 
@@ -647,16 +690,16 @@ class Unchanged(Case):
         self.assertEqual(audit(self.path), report)
 
     def test_fork_copies_the_trace(self):
-        Run(self.path, offline(rounds=2), demo()).execute()
+        Run(self.path, offline(), demo()).execute()
         branch = self.root / "branch"
-        fork(self.path, branch, rounds=3)
+        fork(self.path, branch, tokens=2000)
         self.assertEqual(trace.read(branch), trace.read(self.path))
         self.assertEqual({row["stop"] for row in load(branch).values()}, {"paused"})
         before = trace.read(self.path)
         report = Run.resume(branch).execute()
         self.assertEqual(report, audit(branch))
         self.files = load(branch)
-        self.assertEqual(len(self.files["worker_rounds"]["records"]), 27)
+        self.assertEqual(len(self.files["worker_rounds"]["records"]), len(report["trace"]))
         self.assertEqual(self.files["budget"]["total"]["tokens"], report["usage"]["tokens"])
         self.assertTrue(all(row["versions"] is not None for row in self.files["worker_behaviour"]["records"]))
         self.assertEqual(trace.read(self.path), before)
@@ -669,9 +712,8 @@ class Unchanged(Case):
 
 class LiveAdapter(Case):
     def test_versions_come_from_the_adapter_workspace(self):
-        report = Run(self.path, live(), demo(), planned(self.root, "drop", "work")).execute()
-        self.assertEqual(report["stop"], "rounds")
-        self.assertEqual(versions(self.path), [("1-1", 1, "[5,0,0]"), ("1-1", 2, "[5,5,2]")])
+        one_round(Run(self.path, live(), demo(), planned(self.root, "drop", "work")))
+        self.assertEqual(versions(self.path), [("1-2", 1, "[5,0,0]"), ("1-2", 2, "[5,5,2]")])
         self.files = load(self.path)
         self.assertEqual(self.rows("worker_behaviour", "try", "fault"), [(1, "transient"), (2, None)])
 

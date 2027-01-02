@@ -7,6 +7,7 @@ one long reply. Messages are written here as `{field number: value}`.
 
 import base64
 import gzip
+import hashlib
 import queue
 import struct
 import time
@@ -22,6 +23,7 @@ USAGE = {1: 100, 2: 20, 3: 10, 4: 5}  # Input with both cache counts, output, ca
 READ_LIMIT = "sandbox_read_control_portal"
 SHELL, READ, WRITE, HOOK, CONTEXT = 14, 7, 3, 27, 10  # Work the service asks the CLI to do.
 WEB_FETCH = 9  # A question to the user.
+CHECKPOINT, BLOB = 3, 4  # What the CLI keeps of a conversation: its state, and the data the state names.
 
 
 def segment(value):
@@ -182,6 +184,8 @@ class Turn:
             (dig(row, 1) or b"").decode(): (dig(row, 2) or b"").decode() for row in model.get(3, [])
         }
         self.results, self.context = [], b""
+        # A continued conversation names the data of its earlier turns.
+        self.earlier, self.memory = dig(request, 1, 1), ""
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -305,6 +309,17 @@ class Handler(BaseHTTPRequestHandler):
         # The rules, skills and folder listing that the CLI adds to a prompt.
         send({2: {1: 1000, 15: "context", CONTEXT: {}}})
         turn.context = reply(2, 1000, CONTEXT) or b""
+        if turn.earlier:
+            send({BLOB: {1: 1001, 2: {1: turn.earlier}}})
+            turn.memory = (dig(reply(3, 1001, 2) or b"", 1) or b"").decode()
+
+        def remember(last=""):
+            """Have the CLI save the conversation so far, as the service does after each step."""
+            data = "\n".join([turn.memory, turn.prompt, *turn.results, last]).encode()
+            name = hashlib.sha256(data).digest()
+            send({BLOB: {1: 2000 + len(turn.results), 3: {1: name, 2: data}}})
+            send({CHECKPOINT: {1: name}})
+
         with server.lock:
             server.requests.append(turn)
         while True:
@@ -312,6 +327,7 @@ class Handler(BaseHTTPRequestHandler):
             if step == "drop" or isinstance(step, dict):
                 return step
             if isinstance(step, str):
+                remember(step)
                 send({1: {1: {1: step}}})
                 calls = len(turn.results) + 1
                 if server.usage:
@@ -360,12 +376,14 @@ class Handler(BaseHTTPRequestHandler):
                     "rejected" if 2 in unpack(reply(6, number, WEB_FETCH) or b"") else "allowed"
                 )
             spent(number)
+            remember()
 
 
 def serve(respond, models=("stand-in[effort=high]",), usage=True, switches=(READ_LIMIT,)):
     """Play a scripted model on a free loopback port.
 
     `respond(turn)` returns the next tool use, or the final text, or `refusal(...)`, or "drop" to lose
-    the connection. `turn.results` holds what each earlier tool use returned.
+    the connection. `turn.results` holds what each earlier tool use returned, and `turn.memory` the text of
+    the earlier turns when the CLI continues a conversation.
     """
     return running(Handler, respond=respond, models=models, usage=usage, switches=switches, inboxes={})

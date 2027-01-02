@@ -10,7 +10,6 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from prismcore.config import Config
 from prismcore.evaluation.task import demo
 from prismcore.providers import cli, connect, cursor
 from prismcore.providers.base import Request, materialize, prepare
@@ -22,7 +21,7 @@ from prismcore.runtime.accounting import Budget
 from prismcore.runtime.engine import Run, audit
 from prismtrace.serialization import encode, parse
 from prismtrace.storage import Store
-from tests.support import PREFIX, PYTHON, nested_sandbox, offline
+from tests.support import ANALYSIS, PREFIX, PYTHON, check_sessions, nested_sandbox, offline, rounds
 
 MODEL = "stand-in"
 CUSTOM = 29  # Cursor's number for an error that only carries a text.
@@ -378,6 +377,8 @@ class Local(unittest.TestCase):
         return provider
 
     def respond(self, turn):
+        if "write a brief that helps" in turn.prompt:
+            return encode(ANALYSIS)
         if "Work only inside this directory" not in turn.prompt:
             rows = [
                 dict(representation=f"array {n}", construction="build", improvement="search") for n in (1, 2)
@@ -395,31 +396,18 @@ class Local(unittest.TestCase):
 
 @unittest.skipUnless(CURRENT, "needs a current Cursor CLI and the macOS sandbox")
 class RealCursor(Local):
-    def test_a_round_past_its_steps_is_cut_off(self):
-        def respond(turn):
-            if not turn.results:
-                return connect.write("candidate.json", "[5,5,3]")
-            return connect.shell("echo again")
-
-        with connect.serve(respond) as server:
-            cfg = Config.profile("solo", rounds=1, model=MODEL, round_steps=12)
-            report = Run(self.root / "run", cfg, demo(), self.ready(server)).execute()
-        self.assertEqual((report["stop"], report["winner"]["artifact"]), ("rounds", "[5,5,3]"))
-        self.assertEqual(report["winner"]["summary"], "stopped after 12 steps")
-        self.assertEqual(report, audit(self.root / "run"))
-
     def test_a_run_through_the_real_cli(self):
         (self.root / "secret.txt").write_text("TOP SECRET\n")
         (self.root / "AGENTS.md").write_text("PARENT RULES\n")
         skill = connect.login(self.root / "home") / ".cursor" / "skills-cursor" / "own" / "SKILL.md"
         skill.parent.mkdir(parents=True)
         skill.write_text("---\nname: own\ndescription: A skill of the CLI.\n---\n")
-        with connect.serve(self.respond) as server:
-            cfg = offline(k=2, depth=1, rounds=1, schedule="off", model=MODEL, ordered=False)
+        with connect.serve(self.respond) as server, rounds(1):
+            cfg = offline(k=2, depth=1, model=MODEL, ordered=False)
             report = Run(self.root / "run", cfg, demo(), self.ready(server)).execute()
             self.assertEqual(server.unexpected, [])
-        self.assertEqual(report["calls"], dict(root=1, group=0, worker=2, receiver=0))
-        self.assertEqual((report["failed_attempts"], report["stop"]), (0, "rounds"))
+        calls = {role: count for role, count in report["calls"].items() if count}
+        self.assertEqual((calls, report["failed_attempts"]), (dict(recon=1, root=1, worker=2), 0))
         self.assertEqual(report["winner"]["artifact"], "[5,5,3]")
         self.assertEqual(report, audit(self.root / "run"))
         store = Store(self.root / "run")
@@ -436,7 +424,7 @@ class RealCursor(Local):
             one = dict(input=100, cached_input_subset=10, output=20, reasoning_subset=0, model_call=True)
             self.assertEqual(reply["turns"], [one] * 4)
         spent = parse((self.root / "run" / "prismtrace" / "budget.json").read_text())
-        self.assertEqual([len(row["model_calls"]) for row in spent["records"]], [1, 4, 4])
+        self.assertEqual([len(row["model_calls"]) for row in spent["records"]], [1, 1, 4, 4])
         for row in spent["records"]:
             self.assertEqual(
                 sum(call["input"] + call["output"] for call in row["model_calls"]), row["charged"]
@@ -449,6 +437,17 @@ class RealCursor(Local):
             agent = "Work only inside this directory" in turn.prompt
             self.assertEqual("`candidate.json`:\n\n```\n[0,0,0]\n```" in turn.prompt, agent)
             self.assertEqual((turn.model, turn.parameters), (MODEL, dict(effort="high")))
+
+    def test_an_optimize_round_goes_on_in_the_saved_session(self):
+        check_sessions(
+            self,
+            connect.serve,
+            self.ready,
+            MODEL,
+            seen=lambda turn: "\n".join([turn.memory, turn.prompt, *turn.results]),
+            shell=connect.shell,
+            finish=lambda **body: encode(body),
+        )
 
     def test_refusals_keep_their_class_and_cost_nothing(self):
         answers = {

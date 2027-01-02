@@ -8,10 +8,12 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from prismtrace.serialization import parse
+
 from ..process import kill
 from ..workers.protocol import text as one_line
-from ..workers.worker import TUNER, inline
-from .base import collect, prepare, read_back, unstarted
+from ..workers.worker import inline
+from .base import SESSION, collect, prepare, read_back, reopen, saved, unstarted
 
 # The failure class of an HTTP status. Any other client error is a refused request.
 STATUSES = {401: "auth", 403: "auth", 402: "limit", 429: "limit"}
@@ -30,6 +32,12 @@ OTHERS = (
     "\n\nEvery file you were given is named in this prompt, so you need not list the folder. When you need "
     "files that are not shown here, open the parts you need of them together in one step."
 )
+# What an agent reads first when it goes on with a round that was stopped. The whole prompt follows.
+AGAIN = (
+    "You were stopped in the middle of this round and now go on with it. Your files are as you left them. "
+    "What you have already done in this round counts, so continue from there and do not start over. These "
+    "were and still are your instructions:\n\n"
+)
 
 
 class LoginError(ValueError):
@@ -42,6 +50,27 @@ def loopback(endpoint):
     if url.scheme != "http" or url.hostname != "127.0.0.1" or not url.port or url.path:
         raise ValueError("a stand-in endpoint must be http://127.0.0.1:PORT")
     return endpoint
+
+
+def less(turn, earlier):
+    """A turn's usage without what its session had used before. Some CLI versions may not count that."""
+    if all(turn.get(key, 0) >= count for key, count in earlier.items()):
+        return turn | {key: turn[key] - count for key, count in earlier.items()}
+    return turn
+
+
+def newest(kept, pattern):
+    """The file of the last conversation in a session folder, or None before the first one."""
+    return max(kept.glob(pattern), key=lambda path: path.stat().st_mtime_ns, default=None)
+
+
+def rows(path):
+    """The records of a session file, newest first. A stopped CLI may have left half a line."""
+    for line in reversed(path.read_text(errors="replace").splitlines()):
+        try:
+            yield parse(line)
+        except (ValueError, RecursionError):
+            continue
 
 
 def search_path(toolchain):
@@ -64,7 +93,7 @@ def small_files(request, work):
 
     They are read now, not taken from the request, because an earlier try may have edited them.
     """
-    texts = {name: read_back(name, work)[0] for name in request.files if name != TUNER}
+    texts = {name: read_back(name, work)[0] for name in request.files}
     room, shown = SMALL, set()
     for name in sorted((name for name in texts if texts[name] is not None), key=lambda n: len(texts[n])):
         room -= len(texts[name])
@@ -121,7 +150,11 @@ def broken_rule(text, secret, shared, reached, logins):
 
 
 class Cli:
-    """An adapter supplies `session`, which sets up one try, and `parse`, which reads its output."""
+    """An adapter supplies `session`, which sets up one try, and `parse`, which reads its output.
+
+    A worker's session is kept in the call's folder, where the adapter links the CLI's own folder for
+    sessions. Every other call starts without one and leaves none.
+    """
 
     ready = False
     missing = ()  # What the preflight found of `PROGRAMS` that an agent's commands cannot run.
@@ -151,6 +184,10 @@ class Cli:
         absent = f"\n\nThese programs do not run here: {names}. Check your work with others." if names else ""
         return request.prompt + small_files(request, work) + absent
 
+    def counted(self, kept):
+        """What `parse` needs to leave out the usage that the CLI counts again when it opens a session."""
+        return {}
+
     def call(self, request, cancel, root=None):
         if not self.ready:
             raise ValueError("preflight required")
@@ -163,47 +200,26 @@ class Cli:
 
     def attempt(self, request, cancel, root):
         try:
+            kept = Path(root).resolve() / SESSION
+            again = reopen(request, kept) if request.artifact else False
             with self.session(root, request.role, request.agent) as (args, env, work):
                 prepare(request, work)
+                prompt = (AGAIN if again else "") + self.prompt(request, work)
+                counted = self.counted(kept)
                 start = time.monotonic()
-                output = self.execute(
-                    args, env, work, self.prompt(request, work), cancel, self.beyond(request.steps)
-                )
-                reply = self.parse(*output)
-                if reply.fault == "interrupted" and not cancel.is_set():
-                    reply.error, reply.fault = f"stopped after {request.steps} steps", "steps"
+                reply = self.parse(*self.execute(args, env, work, prompt, cancel), **counted)
                 reply.duration = time.monotonic() - start
                 reply.workspace = str(work)
                 if request.artifact:
                     reply.artifact, reply.artifact_error = collect(request, work)
+                    reply.session = saved(kept)
                 return reply
         except LoginError as problem:
             return unstarted(request, root, error=str(problem), refused=True, fault="auth")
 
-    def beyond(self, limit):
-        """A check of the output so far: whether the agent has begun a step past its limit.
-
-        It counts the events that the finished call would record, so the limit and the report agree. The
-        last allowed step may end, and the agent may then still write its final message.
-        """
-        if limit is None:
-            return None
-        read = 0
-
-        def check(output):
-            nonlocal read
-            end = output.rfind(b"\n") + 1
-            if end == read:
-                return False
-            read = end
-            events = self.parse(output[:end].decode(errors="replace")).events
-            return sum(event.get("type") != "unknown" for event in events) > limit
-
-        return check
-
     @staticmethod
-    def execute(args, env, work, prompt, cancel, beyond=None):
-        # A file, not a pipe: after a timeout, communicate() may never send the rest of its input.
+    def execute(args, env, work, prompt, cancel):
+        # A file, not a pipe: after its short wait, communicate() may never send the rest of its input.
         with tempfile.TemporaryFile() as stdin:
             stdin.write(prompt.encode())
             stdin.seek(0)
@@ -222,9 +238,9 @@ class Cli:
                 try:
                     stdout, stderr = proc.communicate(timeout=0.1)
                     break
-                except subprocess.TimeoutExpired as waiting:
-                    # The run decides when a call ends. The adapter has no time limit of its own.
-                    if cancel.is_set() or (beyond and beyond(waiting.output or b"")):
+                except subprocess.TimeoutExpired:
+                    # Only a pause or a broken evaluator stops a call. It has no time limit.
+                    if cancel.is_set():
                         interrupted = True
                         kill(proc)
                         stdout, stderr = proc.communicate()

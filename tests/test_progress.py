@@ -4,8 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from prismcore.orchestration.adaptive import AdaptivePolicy, unified_diff_text
-from prismcore.orchestration.planning import preview
+from prismcore.orchestration.policy import Policy, unified_diff_text
 from prismcore.orchestration.search import Track, better, gained
 from prismcore.providers.base import Reply
 from prismcore.providers.scripted import Scripted
@@ -14,8 +13,8 @@ from prismcore.workers.protocol import validate_redirect
 from prismtrace.serialization import parse
 from prismtrace.stages import format_summary, summarize, write
 from prismtrace.storage import Store
-from tests.support import decisions, edit, offline, records, reply, workspaces
-from tests.test_adaptive import make_candidate
+from tests.support import decisions, edit, offline, records, reply, rounds, workspaces
+from tests.test_policy import make_candidate
 from tests.test_trace import load
 from tests.test_workspace import Lines, task
 
@@ -63,8 +62,8 @@ WAY = dict(representation="a new way", construction="c", improvement="i")
 
 def settings(**changes):
     """Four tracks that commit in dispatch order, without grace branches unless a test asks for them."""
-    base = dict(method="adaptive", k=2, depth=2, rounds=5, schedule="progress", tokens=1_000_000)
-    return offline(**(base | dict(speculative_grace=0, combine_grace=0) | changes))
+    base = dict(k=2, depth=2, tokens=1_000_000, speculative_grace=0, combine_grace=0)
+    return offline(**(base | changes))
 
 
 def exchanges(row):
@@ -77,7 +76,7 @@ def exchanges(row):
 class Measure(unittest.TestCase):
     def follow(self, rows, factor=4, metric="min", scale=1):
         """Pass recorded rounds to the policy. Returns the weak and big ones and when a track stalls."""
-        policy = AdaptivePolicy(settings(worth=factor), metric)
+        policy = Policy(settings(worth=factor), metric)
         sign = scale if metric == "min" else -scale
         initial = make_candidate("initial", 147734 * sign, author="initial")
         known, leader = {"initial": initial}, initial
@@ -127,29 +126,20 @@ class Measure(unittest.TestCase):
             self.assertFalse({"2.1:2", "1.1:2", "1.2:2", "2.2:2"} & weak)
 
     def test_a_round_the_provider_broke_is_not_measured(self):
-        policy = AdaptivePolicy(settings(), "min")
+        policy = Policy(settings(), "min")
         start = make_candidate("initial", 100)
         track = Track("1.1", {}, start)
         broken = make_candidate("1.1:1", None, code="", status="provider_error", parent="initial")
-        for cut_off, worth, count in ((False, None, 0), (True, "weak", 1)):
-            found = policy.record_attempt(track, broken, start, None, start, 5, False, False, cut_off=cut_off)
-            self.assertEqual((found, policy.weak.get("1.1", 0)), (worth, count))
+        found = policy.record_attempt(track, broken, start, None, start, 5, False, False)
+        self.assertEqual((found, policy.weak.get("1.1", 0)), (None, 0))
 
     def test_priority_follows_worth_and_not_any_gain(self):
-        policy = AdaptivePolicy(settings(explore_weight=0), "min")
+        policy = Policy(settings(explore_weight=0), "min")
         policy.gains, policy.rates = [10, 10, 10, 10], [1, 1, 1, 1]
         self.assertEqual(policy.reward(10, 10, True, False), 0.5)
         self.assertLess(policy.reward(1, 100, True, False), 0.01)
         self.assertGreater(policy.reward(90, 10, True, False), 0.89)
         self.assertEqual(policy.reward(-1, 10, False, False), 0)
-
-    def test_a_waiting_combination_comes_before_a_redirect(self):
-        policy = AdaptivePolicy(settings(), "min")
-        track = Track("1.1", {}, make_candidate("initial", 100))
-        policy.weak["1.1"] = 2
-        self.assertTrue(policy.should_redirect(track))
-        track.pair = (track.best, track.best, "note", ("OURS", "OFFER"))
-        self.assertFalse(policy.should_redirect(track))
 
     def test_a_direction_in_use_is_not_new(self):
         body = dict(diagnosis="d", direction=WAY, seed="self")
@@ -164,11 +154,14 @@ class Runs(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.path = Path(tmp.name).resolve() / "run"
 
-    def run_tracks(self, script, metric="min", **changes):
+    def run_tracks(self, script, metric="min", number=5, **changes):
         job = task()
         initial = "2000\n" if metric == "min" else "-2000\n"
         job = type(job)(job.public, initial, metric, [0], artifact=job.artifact)
-        report = Run(self.path, settings(**changes), job, Scripted(script=script), scorer=Lines()).execute()
+        with rounds(number):
+            report = Run(
+                self.path, settings(**changes), job, Scripted(script=script), scorer=Lines()
+            ).execute()
         self.assertEqual(report, audit(self.path))
         return report
 
@@ -269,7 +262,7 @@ class Runs(unittest.TestCase):
             with self.subTest(ordered=ordered):
                 self.path = self.path.with_name(f"ordered-{ordered}")
                 report = self.run_tracks(
-                    self.steps({"2.2:4": 100}, choose=lambda offers: "2.2"), rounds=7, ordered=ordered
+                    self.steps({"2.2:4": 100}, choose=lambda offers: "2.2"), number=7, ordered=ordered
                 )
                 self.assertEqual(self.progress(report)["2.2:4"], "breakthrough")
                 found, following = None, {}
@@ -288,7 +281,7 @@ class Runs(unittest.TestCase):
 
     def test_a_worker_gets_the_patch_it_has_to_bring_across(self):
         script = self.steps({"2.2:4": 100}, choose=lambda offers: "2.2" if "2.2" in offers else None)
-        self.run_tracks(script, rounds=6)
+        self.run_tracks(script, number=6)
         known, seen = replay(Store(self.path)).candidates, set()
         for call in workspaces(Store(self.path)):
             patch = call["files"].get("reference/idea.patch")
@@ -312,35 +305,29 @@ class Runs(unittest.TestCase):
         scores = {1: 900, 2: 1500, 3: 1200, 4: 850}
 
         def script(req, work, cancel):
-            return edit(req, work, f"{scores[req.round]}\n" + f"line {req.round}\n" * 9)
+            if req.role == "worker":
+                return edit(req, work, f"{scores[req.round]}\n" + f"line {req.round}\n" * 9)
 
-        report = self.run_tracks(
-            script, k=1, depth=0, rounds=4, directions=False, schedule="off", speculative_grace=3
-        )
+        report = self.run_tracks(script, number=4, k=1, depth=0, speculative_grace=3)
         rows = {row["id"]: (row["parent"], row["gain"], row["progress"]) for row in report["trace"]}
         # The third round gained 300 over the broken draft and nothing over the track's best.
         self.assertEqual(rows["solo:3"], ("solo:2", -300, "weak"))
         self.assertEqual(rows["solo:4"], ("solo:3", 50, "ordinary"))
 
     def test_an_idea_is_offered_once(self):
-        for exchange in ("orchestrator", "score", "combine"):
-            with self.subTest(exchange):
-                self.path = self.path.with_name(exchange)
-                gains = {f"1.1:{n}": 0 for n in range(2, 12)}
-                report = self.run_tracks(self.steps(gains), rounds=11, exchange=exchange, max_redirects=0)
-                self.assertTrue(report["decisions"])
-                offered = [
-                    (track, offer)
-                    for op, row in Store(self.path).read()
-                    for event in exchanges(row)
-                    for track, batch in event["batches"].items()
-                    for offer in batch.values()
-                ]
-                self.assertTrue(offered)
-                self.assertEqual(len(offered), len(set(offered)))
-                self.assertEqual(report["repeated_offers"], 0)
-                if exchange != "orchestrator":
-                    self.assertEqual(report["calls"]["receiver"], 0)
+        gains = {f"1.1:{n}": 0 for n in range(2, 12)}
+        report = self.run_tracks(self.steps(gains), number=11, stall_rounds=99)
+        self.assertTrue(report["decisions"])
+        offered = [
+            (track, offer)
+            for op, row in Store(self.path).read()
+            for event in exchanges(row)
+            for track, batch in event["batches"].items()
+            for offer in batch.values()
+        ]
+        self.assertTrue(offered)
+        self.assertEqual(len(offered), len(set(offered)))
+        self.assertEqual(report["repeated_offers"], 0)
 
     def test_pause_resume_and_fork_decide_the_same(self):
         gains = {"2.1:3": 0, "2.1:4": 0, "2.2:5": 100, "1.2:5": 1, "1.2:6": 1}
@@ -348,7 +335,7 @@ class Runs(unittest.TestCase):
         # A pause interrupts every call in flight, which changes the order the tracks finish in. With one
         # call at a time the order stays the same, and so must every decision. The large weight makes the
         # tracks take turns.
-        single = dict(rounds=7, parallel=1, explore_weight=100)
+        single = dict(number=7, parallel=1, explore_weight=100)
         whole = self.run_tracks(script, **single)
         self.assertTrue(whole["decisions"] and whole["redirections"])
         for role, number in (("receiver", 4), ("receiver", 6), ("redirect", 5)):
@@ -365,30 +352,17 @@ class Runs(unittest.TestCase):
                 stopped = self.run_tracks(pausing, **single)
                 self.assertTrue(hit)
                 self.assertEqual(stopped["stop"], "paused")
-                done = Run.resume(
-                    self.path,
-                    task=replay(Store(self.path)).task,
-                    provider=Scripted(script=script),
-                    scorer=Lines(),
-                ).execute()
+                with rounds(7):
+                    done = Run.resume(self.path, provider=Scripted(script=script), scorer=Lines()).execute()
                 self.assertEqual(done, audit(self.path))
                 self.assertEqual(self.choices(done), self.choices(whole))
         source, self.path = self.path.with_name("run"), self.path.with_name("forked")
-        fork(source, self.path, rounds=9)
-        report = Run.resume(
-            self.path, task=replay(Store(source)).task, provider=Scripted(script=script), scorer=Lines()
-        ).execute()
-        self.assertEqual((report["stop"], report), ("rounds", audit(self.path)))
+        fork(source, self.path)
+        with rounds(9):
+            report = Run.resume(self.path, provider=Scripted(script=script), scorer=Lines()).execute()
+        self.assertEqual(report, audit(self.path))
+        self.assertGreater(len(report["trace"]), len(whole["trace"]))
         self.assertEqual(report["trace"][: len(whole["trace"])], whole["trace"])
-
-    def test_the_preview_does_not_guess(self):
-        plan = preview(settings())
-        self.assertIsNone(plan["calls"]["receiver"])
-        self.assertIsNone(plan["possible_exchange_batches"])
-        self.assertEqual((plan["exchange"], plan["expected_tokens"]), ("orchestrator", "unknown"))
-        self.assertEqual(preview(settings(schedule="off"))["calls"]["receiver"], 0)
-        # Any depth works, because there are no levels to schedule.
-        self.assertEqual(settings(depth=3).milestones(), {})
 
 
 if __name__ == "__main__":

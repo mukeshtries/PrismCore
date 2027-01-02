@@ -1,4 +1,4 @@
-"""Private workspaces, prompt rendering and one-proposal worker policy.
+"""Private workspaces, prompt rendering and the two kinds of worker round.
 
 Every request is a pure function of the task and the track's recorded state, so replay rebuilds
 the same prompt and files and compares them with what was stored.
@@ -10,11 +10,11 @@ from importlib.resources import files
 
 from prismtrace.serialization import encode
 
-from ..orchestration.adaptive import unified_diff_text
-from ..orchestration.search import OFFER, OURS, better, select
+from ..orchestration.policy import unified_diff_text
+from ..orchestration.search import OFFER, OURS, better
 from ..providers.base import Request
 from .outline import outline
-from .protocol import DIRECTION
+from .protocol import DIRECTION, EXPLORE, OPTIMIZE
 
 PROMPTS = files("prismcore") / "prompts"
 TEMPLATES = {
@@ -22,7 +22,8 @@ TEMPLATES = {
     for name in (
         "split",
         "receive",
-        "worker",
+        "explore",
+        "optimize",
         "isolation",
         "recon",
         "redirect",
@@ -35,27 +36,25 @@ IDEAS = "context/ideas.jsonl"
 PATCH = "idea.patch"
 ANALYSIS = "context/analysis.md"
 LIMITS = "context/task_limits.json"
-TUNER, TUNING = "context/tune.py", "context/tune.json"
-TUNE = (files("prismcore") / "workers" / "tune.py").read_text()
-TEMPLATE = dict(
-    root="split",
-    group="split",
-    receiver="receive",
-    worker="worker",
-    recon="recon",
-    redirect="redirect",
-)
+LOOPS = 5  # Of one optimize round.
+TEMPLATE = dict(root="split", group="split", receiver="receive", recon="recon", redirect="redirect")
 # The candidate fields each role may read. A new field stays hidden until it is listed here.
 FIELDS = dict(
-    worker=("id", "score", "status", "summary", "change", "owner"),
+    worker=("id", "kind", "score", "status", "summary", "change", "owner"),
     receiver=("id", "score", "gain", "status", "summary", "change", "author", "direction", "slot"),
     idea=("id", "author", "score", "gain", "cost", "summary", "change"),
-    redirect=("id", "score", "status", "summary", "change", "author", "direction", "slot"),
+    redirect=("id", "kind", "score", "status", "summary", "change", "author", "direction", "slot"),
 )
 # What a worker is told about its direction, when it has one.
 ASSIGNED = (
     "This is your track's approach. Other tracks explore different ones. How you pursue it is up to you, and "
     "if the evidence contradicts a part of it, depart from that part and say why in your final message."
+)
+# The one idea of an explore round that does not go on with anything.
+NEW = (
+    "Choose one new idea: a single change that you can state in one sentence. It follows the direction above, "
+    f"and it is clearly different from every earlier attempt in `{ATTEMPTS}`. Another setting for something "
+    "that was already tried is not a new idea."
 )
 OWNERS = {OURS: "your track's best candidate", OFFER: "the candidate offered to your track"}
 
@@ -96,6 +95,8 @@ class Context:
         files=None,
         artifact=None,
         workspace="",
+        kind=None,
+        session=None,
         **fields,
     ):
         """Agents find the task's files in their workspace. Tool-free roles get the statement's inlined."""
@@ -109,12 +110,12 @@ class Context:
             )
         else:
             public += "".join(inline(name, task.support[name]) for name in task.statement or ())
-        prompt = TEMPLATES[TEMPLATE[role]].format(
+        prompt = TEMPLATES[kind or TEMPLATE[role]].format(
             artifact=task.artifact, public_task=public, workspace=workspace, **fields
         )
         if agent:
             prompt += TEMPLATES["isolation"]
-        return Request(role, actor, number, prompt, files or {}, artifact, agent)
+        return Request(role, actor, number, prompt, files or {}, artifact, agent, kind, session)
 
     def patch(self, candidate, candidates):
         """The exact change that a candidate's round made to the one it started from, if it had a round."""
@@ -208,7 +209,24 @@ class Context:
             direction=describe(track.direction),
         )
 
-    def worker(
+    def scoring(self):
+        if self.task.score:
+            return f"Run `{shlex.join(self.task.score)}`. It prints the score as its last line."
+        return (
+            "This task has no scoring command, so measure the score yourself, as closely to the task's own rules "
+            "as you can, and in the same way every time."
+        )
+
+    def evidence(self, track, parent):
+        """What every worker round is given: the version it starts from and the history of its track."""
+        seen = dict(id=parent.id, score=parent.score, status=parent.status, feedback=parent.feedback)
+        return {
+            self.task.artifact: parent.artifact,
+            FEEDBACK: encode(seen),
+            ATTEMPTS: self.attempts("worker", track),
+        }
+
+    def explore(
         self,
         track,
         parent,
@@ -217,28 +235,18 @@ class Context:
         owners=None,
         patch=None,
         *,
-        adaptive=False,
         analysis=None,
         last_attempt=None,
         last_diff=None,
         branch=None,
-        track_best=None,
     ):
+        """A round for one idea: a new one, the combination of two candidates, or an unfinished branch."""
         role, name = "worker", self.task.artifact
-        contents = {
-            name: parent.artifact,
-            FEEDBACK: encode(
-                dict(id=parent.id, score=parent.score, status=parent.status, feedback=parent.feedback)
-            ),
-            ATTEMPTS: self.attempts(role, track),
-            TUNER: TUNE,
-            TUNING: encode(dict(artifact=name, metric=self.task.metric, score=self.task.score)),
-        }
-        workspace = combination = branch_context = ""
-        if adaptive and analysis:
+        contents, workspace, idea = self.evidence(track, parent), "", NEW
+        if analysis:
             contents[ANALYSIS] = analysis
             workspace += f"- `{ANALYSIS}`: an analysis of the task, written before the search began.\n"
-        if adaptive and last_attempt is not None and last_attempt.id != parent.id:
+        if last_attempt is not None and last_attempt.id != parent.id:
             if last_attempt.artifact:
                 contents[f"context/last_attempt/{name}"] = last_attempt.artifact
             contents["context/last_attempt/record.json"] = record(role, last_attempt)
@@ -248,20 +256,20 @@ class Context:
                 f"- `context/last_attempt/`: the track's previous attempt, which is not the one you start from "
                 f"(`{last_attempt.id}`, score={last_attempt.score}, status={last_attempt.status}).\n"
             )
-        if adaptive and branch is not None and track_best is not None:
-            contents[f"context/track_best/{name}"] = track_best.artifact
-            contents["context/track_best/record.json"] = record(role, track_best)
+        if branch is not None:
+            best = track.best
+            contents[f"context/track_best/{name}"] = best.artifact
+            contents["context/track_best/record.json"] = record(role, best)
             workspace += (
                 f"- `context/track_best/{name}` and `context/track_best/record.json`: your track's current "
-                f"best candidate (`{track_best.id}`, score={track_best.score}).\n"
+                f"best candidate (`{best.id}`, score={best.score}).\n"
             )
-            label = "combination" if branch.kind == "combine" else "speculative rewrite"
-            branch_context = (
-                f"\n# Active Branch\n\nYou are continuing an in-progress {label} (`{parent.id}`, "
+            label = "combination" if branch.kind == "combine" else "rewrite"
+            idea = (
+                f"Your idea is already chosen: continue the unfinished {label} in `{name}` (`{parent.id}`, "
                 f"score={parent.score}, status={parent.status}). It has not beaten your track's best "
-                f"(`{track_best.id}`, score={track_best.score}) yet. Counting this round, it has "
-                f"{branch.remaining} round(s) left to do so before the track returns to its best. Judge for "
-                f"yourself whether to carry it on, change it or go back to the best.\n"
+                f"(`{best.id}`, score={best.score}) yet. Counting this round, it has {branch.remaining} "
+                "round(s) left to do so before the track returns to its best."
             )
         if reference:
             start, other = owners
@@ -278,22 +286,16 @@ class Context:
                     f"- `reference/{PATCH}`: the exact change that the round behind {other} made to the candidate "
                     "it started from.\n"
                 )
-            combination = (
-                "\n# Combination\n\nThis round has two candidates to draw on. Aim for one that beats both:\n\n"
+            idea = (
+                "Your idea is already chosen: combine these two candidates into one that beats both.\n\n"
                 f"- `{name}` is {start}, {OWNERS[start]}. Edit this file.\n"
                 f"- `reference/{name}` is {other}, {OWNERS[other]}. It is for reading.\n\n"
                 "This note comes with them. Nobody has tested what it suggests, and how to use it is your "
-                f"decision:\n\n{note}\n"
+                f"decision:\n\n{note}"
             )
         code = {name: parent.artifact}
         if reference:
             code[f"reference/{name}"] = reference.artifact
-        scoring = (
-            f"It scores with `{shlex.join(self.task.score)}`."
-            if self.task.score
-            else 'This task has no scoring command of its own, so add `--score "COMMAND"`: '
-            "a command that prints the score as its last line."
-        )
         return self.request(
             role,
             track.name,
@@ -301,13 +303,32 @@ class Context:
             contents,
             name,
             workspace,
+            EXPLORE,
             metric=goal(self.task.metric),
             direction=describe(track.direction) + (f"\n\n{ASSIGNED}" if track.direction else ""),
-            combination=combination,
-            branch_context=branch_context,
+            idea=idea,
             # Sorted, because a replayed task lists its files in the order of the log.
             outline=outline(code | dict(sorted(self.task.support.items()))),
-            scoring=scoring,
+            scoring=self.scoring(),
+        )
+
+    def optimize(self, track):
+        """A round of small steps from the track's best version, by the agent that made it."""
+        best = track.best
+        return self.request(
+            "worker",
+            track.name,
+            track.round + 1,
+            self.evidence(track, best),
+            self.task.artifact,
+            "",
+            OPTIMIZE,
+            best.session,
+            metric=goal(self.task.metric),
+            version=best.id,
+            score=best.score,
+            loops=LOOPS,
+            scoring=self.scoring(),
         )
 
 
@@ -317,36 +338,32 @@ class Worker:
     def __init__(self, context):
         self.context = context
 
-    def assignment(self, track, candidates, *, adaptive=None, analysis=None):
-        if adaptive is None:
-            parent, ref, note, owners = select(track)
-        else:
-            parent, ref, note, owners, branch = adaptive.select(track)
+    def assignment(self, track, candidates, policy, kind, analysis=None):
+        """The request of a track's next round, the version it starts from, and the other one it combines."""
+        if kind == OPTIMIZE:
+            return self.context.optimize(track), track.best, None
+        parent, ref, note, owners, branch = policy.select(track)
         # A worker that starts from the offer has its idea already.
         patch = self.context.patch(ref, candidates) if owners == (OURS, OFFER) else None
-        if adaptive is None:
-            return self.context.worker(track, parent, ref, note, owners, patch), parent, ref, note
-        last = adaptive.last_attempt.get(track.name)
+        last = policy.last_attempt.get(track.name)
         last_diff = None
         if last is not None and last.id != parent.id and last.artifact and last.parent in candidates:
             before = candidates[last.parent].artifact
             if before:
                 last_diff = unified_diff_text(before, last.artifact, self.context.task.artifact)
-        request = self.context.worker(
+        request = self.context.explore(
             track,
             parent,
             ref,
             note,
             owners,
             patch,
-            adaptive=True,
             analysis=analysis,
             last_attempt=last,
             last_diff=last_diff,
             branch=branch,
-            track_best=track.best if branch is not None else None,
         )
-        return request, parent, ref, note
+        return request, parent, ref
 
     def generate(self, provider, request, cancel, root=None):
         return provider.call(request, cancel, root)

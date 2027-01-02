@@ -1,6 +1,6 @@
 """Print the cycle count of perf_takehome.py, after one check of its output values.
 
-A quick local score for tuning. tests/submission_tests.py makes all eight checks.
+A quick local score for the agents. tests/submission_tests.py makes all eight checks.
 """
 
 import sys

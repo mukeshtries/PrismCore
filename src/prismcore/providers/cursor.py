@@ -5,6 +5,7 @@ workspace, where the CLI's sandbox runs each command and limits the file tools. 
 no tool.
 """
 
+import hashlib
 import json
 import os
 import re
@@ -22,13 +23,15 @@ from prismtrace.serialization import encode, parse
 from ..workers.protocol import schema
 from ..workers.protocol import text as one_line
 from . import connect
-from .base import Reply
-from .cli import Cli, LoginError, broken_rule, loopback, rule_breaking, search_path, shell_setup
+from .base import SESSION, Reply
+from .cli import Cli, LoginError, broken_rule, loopback, newest, rule_breaking, search_path, shell_setup
 
 HOME = Path.home() / ".prismcore" / "cursor"
 # Where the workspaces are while the CLI runs.
 CALLS = Path.home() / ".prismcore" / "calls"
-REQUIRED_FLAGS = (*("--print", "--output-format", "--endpoint", "--model", "--mode", "--sandbox", "--trust"),)
+REQUIRED_FLAGS = (
+    *("--print", "--output-format", "--endpoint", "--model", "--mode", "--sandbox", "--trust", "--resume"),
+)
 # Tools that no call may use. The first list is the CLI's own permission rules. The second names tools
 # that run on Cursor's servers or start another agent: they ask the CLI's hooks first.
 OFF = ("WebFetch(*)", "WebSearch(*)", "Mcp(*:*)")
@@ -317,7 +320,7 @@ class Cursor(Cli):
     def session(self, root, role, agent, stand_in=None):
         """Set up one try of a call: its command line, environment and workspace.
 
-        Only the workspace and the login outlive the try.
+        Only the workspace, a worker's session and the login outlive the try.
         """
         endpoint, home = stand_in or (self.endpoint, self.home)
         self.check_login(home)
@@ -361,9 +364,25 @@ class Cursor(Cli):
                 CURSOR_EMIT_MODEL_CALL_USAGE="1",
                 NO_OPEN_BROWSER="1",
             )
-            yield [str(self.binary), *self.command_line(agent, endpoint)], env, work
+            chat = self.chat(Path(root).resolve() / SESSION, config, work) if role == "worker" else None
+            yield [str(self.binary), *self.command_line(agent, endpoint, chat)], env, work
 
-    def command_line(self, agent, endpoint):
+    @staticmethod
+    def chat(kept, config, work):
+        """Link the session folder into the CLI's home. Returns the id of the chat it holds, if any.
+
+        The CLI looks for a chat in a folder named after its workspace, which moves with every try.
+        """
+        kept.mkdir(mode=0o700, exist_ok=True)
+        (config / "chats").symlink_to(kept)
+        store = newest(kept, "*/*/store.db")
+        if store is None:
+            return None
+        here = kept / hashlib.md5(str(work).encode()).hexdigest()
+        store.parent.parent.rename(here)
+        return store.parent.name
+
+    def command_line(self, agent, endpoint, chat=None):
         return [
             *(["--endpoint", endpoint] if endpoint else []),
             "--print",
@@ -374,6 +393,7 @@ class Cursor(Cli):
             "--sandbox",
             "enabled",
             *([] if agent else ["--mode", "ask"]),
+            *(["--resume", chat] if chat else []),
             "--model",
             self.choice,
         ]

@@ -6,7 +6,7 @@ from math import isfinite
 
 from prismtrace.serialization import digest, encode, parse
 
-# The shared status vocabulary (paper A.2). "tampered" and "invalid_score" are set by the runtime only.
+# The shared status vocabulary. "tampered" and "invalid_score" are set by the runtime only.
 STATUSES = ("ok", "wrong_answer", "timeout", "memory", "crash", "invalid_output", "infrastructure")
 
 

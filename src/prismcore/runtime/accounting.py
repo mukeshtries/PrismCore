@@ -25,28 +25,13 @@ class Budget:
 
     @property
     def stop(self):
-        if self.tokens >= self.cfg.tokens:
-            return "tokens"
-        if self.elapsed >= self.cfg.wall:
-            return "wall"
-        if self.cfg.cost is not None and self._cost >= Decimal(str(self.cfg.cost)):
-            return "cost"
-        return None
+        return "tokens" if self.tokens >= self.cfg.tokens else None
 
     def can_admit(self, key):
         with self.lock:
             if key in self.active or self.stop:
                 return False
-            if self.active:
-                needed = self.reserved + self.cfg.reserve
-                if self.tokens + needed > self.cfg.tokens:
-                    return False
-                if (
-                    self.cfg.cost is not None
-                    and self.cost + needed * max(self.cfg.prices.values()) > self.cfg.cost
-                ):
-                    return False
-            return True
+            return not self.active or self.tokens + self.reserved + self.cfg.reserve <= self.cfg.tokens
 
     def admit(self, key):
         with self.lock:

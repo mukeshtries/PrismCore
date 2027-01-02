@@ -8,7 +8,9 @@ from statistics import median
 
 from prismtrace.serialization import digest, encode, parse
 
-from .base import Reply, collect, prepare, unstarted
+from ..workers.protocol import OPTIMIZE
+from ..workers.worker import LOOPS
+from .base import SESSION, Reply, collect, prepare, reopen, saved, unstarted
 
 FAMILIES = (
     "coordinate descent",
@@ -26,11 +28,12 @@ class Scripted:
     """A script is called as script(request, work, cancel). It may return a Reply, or None for the default.
 
     `work` is the call's private directory, or None for a tool-free call. A script edits the artifact
-    file there, exactly as an agent would.
+    file there, exactly as an agent would. The session of a worker is one file, with a line for every try
+    that the agent remembers.
     """
 
     simulated = True
-    identity = "scripted-v2"
+    identity = "scripted-v3"
 
     def __init__(self, seed=17, script=None):
         self.seed = seed
@@ -48,7 +51,12 @@ class Scripted:
         owned = root is None
         tmp = tempfile.TemporaryDirectory() if owned else None
         try:
-            work = prepare(request, Path(tmp.name).resolve() / "work" if owned else Path(root) / "work")
+            root = Path(tmp.name).resolve() if owned else Path(root)
+            work, kept = prepare(request, root / "work"), root / SESSION
+            if request.artifact:
+                reopen(request, kept)
+                with (kept / "memory.txt").open("a") as memory:
+                    memory.write(f"{request.kind} {request.actor}:{request.round}\n")
             reply = self.script(request, work, cancel) if self.script else None
             if reply is None and request.role == "recon":
                 reply = Reply(self.recon(work), [dict(input=30, output=30)])
@@ -58,10 +66,12 @@ class Scripted:
                 reply = Reply(self.receive(request.prompt, work), [dict(input=10, output=10)])
             elif reply is None:
                 rng = random.Random(digest([self.seed, request.actor, request.round]))
-                reply = Reply(self.work(request, work, rng), [dict(input=50, output=50)])
+                play = self.optimize if request.kind == OPTIMIZE else self.explore
+                reply = Reply(play(request, work, rng), [dict(input=50, output=50)])
             reply.workspace = reply.workspace or str(work)
             if request.artifact:
                 reply.artifact, reply.artifact_error = collect(request, work)
+                reply.session = saved(kept)
             if reply.error and not reply.fault:
                 reply.fault = "interrupted" if reply.error == "interrupted" or reply.refused else "output"
             return reply
@@ -133,17 +143,43 @@ class Scripted:
         return {"decisions": rows}
 
     @staticmethod
-    def work(request, work, rng):
-        path = work / request.artifact
+    def measured(path, work):
+        """The values of a candidate and how far each one is off, or None without numeric feedback."""
         try:
             values = parse(path.read_text())
             feedback = parse((work / "context/feedback.json").read_text())["feedback"]
             errors = [row["feedback"]["errors"] for row in feedback]
             residuals = list(map(median, zip(*errors, strict=True)))
-            if not residuals or len(values) != len(residuals):
-                raise ValueError
+            return (values, residuals) if residuals and len(values) == len(residuals) else None
         except (ValueError, TypeError, KeyError, RecursionError):
+            return None
+
+    @classmethod
+    def optimize(cls, request, work, rng):
+        """Five loops: move one coordinate, and keep the move only if the error gets smaller."""
+        path = work / request.artifact
+        known = cls.measured(path, work)
+        if known is None:
+            return dict(summary="Keep the version", change="No numeric feedback")
+        values, residuals = known
+        loops = []
+        for number in range(1, LOOPS + 1):
+            axis, step = rng.randrange(len(values)), rng.choice((-1, 1))
+            better = abs(residuals[axis] - step) < abs(residuals[axis])
+            if better:
+                values[axis] += step
+                residuals[axis] -= step
+                path.write_text(encode(values))
+            loops.append(f"{number}. coordinate {axis} by {step}: {'kept' if better else 'undone'}")
+        return dict(summary=f"Optimized in {LOOPS} loops", change=", ".join(loops))
+
+    @classmethod
+    def explore(cls, request, work, rng):
+        path = work / request.artifact
+        known = cls.measured(path, work)
+        if known is None:
             return dict(summary="Keep baseline", change="No numeric feedback")
+        values, residuals = known
         axes = list(range(len(values)))
         rng.shuffle(axes)
         reference = work / "reference" / request.artifact

@@ -71,12 +71,11 @@ def journal(store):
 class Evaluator:
     """Evaluations run on their own pool, separate from agent calls, one per reserved core."""
 
-    def __init__(self, store, task, scorer, limit, parallel=1, start=0, cores=None, tracer=None):
+    def __init__(self, store, task, scorer, parallel=1, cores=None, tracer=None):
         self.tracer = tracer or Tracer()
-        self.store, self.task, self.scorer, self.limit = store, task, scorer, limit
+        self.store, self.task, self.scorer = store, task, scorer
         self.lock = threading.RLock()
         self.claims, self.results, owners = journal(store)
-        self.used = sum(x["charge"] for x in list(self.claims.values())[start:])
         self.cache = {}
         self.tickets = {}
         self.cores = queue.SimpleQueue()
@@ -140,32 +139,25 @@ class Evaluator:
             else:
                 hit = key in self.cache
                 count = len(instances)
-                charge = count if not hit and self.used + count <= self.limit else 0
                 claim = dict(
                     id=eid,
                     key=key,
                     split=split,
                     blob=self.store.put(artifact),
                     hit=hit,
-                    charge=charge,
+                    charge=0 if hit else count,
                     count=count,
                     repeat=repeat,
                     identity=self.scorer.identity,
                 )
                 self.store.append("submit", claim, "journal")
                 self.claims[eid] = claim
-                self.used += charge
             claim = self.claims[eid]
             if claim["hit"]:
                 owner = self.cache[key]
                 future = self.pool.submit(lambda: self.finish(eid, Result(**owner.result()["result"])))
-            elif claim["charge"]:
+            else:
                 future = self.pool.submit(self.evaluate, eid, artifact, instances)
                 self.cache[key] = future
-            else:
-                future = Future()
-                future.set_result(
-                    self.finish(eid, failure("infrastructure", len(instances), "evaluation budget"))
-                )
             self.tickets[eid] = future
             return future

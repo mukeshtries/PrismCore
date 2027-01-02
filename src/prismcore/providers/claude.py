@@ -21,14 +21,17 @@ from prismtrace.serialization import encode, parse
 from ..workers.protocol import schema
 from ..workers.protocol import text as one_line
 from . import messages
-from .base import Reply
+from .base import SESSION, Reply
 from .cli import (
     STATUSES,
     Cli,
     LoginError,
     broken_rule,
+    less,
     loopback,
     missing_programs,
+    newest,
+    rows,
     rule_breaking,
     search_path,
     shell_setup,
@@ -54,9 +57,11 @@ SAVED = "Claude Code-credentials"
 FOUND = "SAVED-LOGIN"
 REQUIRED_FLAGS = (
     *("--print", "--output-format", "--verbose", "--model", "--effort", "--json-schema", "--settings"),
-    *("--no-session-persistence", "--strict-mcp-config", "--restricted", "--tools"),
+    *("--no-session-persistence", "--resume", "--strict-mcp-config", "--restricted", "--tools"),
     *("--disable-slash-commands", "--permission-prompts"),
 )
+# Where the CLI keeps the conversations of its home, one file each, in a folder per workspace.
+TALK = "*/*.jsonl"
 EXIT = re.compile(r"Exit code (\d+)\b")
 # The CLI's wording for failures whose status does not say enough.
 LIMIT = re.compile(r"\b(?:usage|session|weekly|spend(?:ing)?) limit|credit balance", re.I)
@@ -102,8 +107,26 @@ def tool_event(block, result=None):
     return event | (dict(path=path) if path else {})
 
 
-def parse_stream(text, stderr="", code=0, interrupted=False):
-    """Read the CLI's JSONL. Tool use is recorded and usage is never judged."""
+def spent(models):
+    """The usage of every model the CLI used, so that a call it makes on its own is charged too."""
+
+    def total(*names):
+        return sum(row.get(name) or 0 for row in models.values() for name in names)
+
+    cached = total("cacheReadInputTokens")
+    return dict(
+        input=total("inputTokens", "cacheCreationInputTokens") + cached,
+        cached_input_subset=cached,
+        output=total("outputTokens"),
+        reasoning_subset=total("thinkingTokens"),
+    )
+
+
+def parse_stream(text, stderr="", code=0, interrupted=False, earlier=None):
+    """Read the CLI's JSONL. Tool use is recorded and usage is never judged.
+
+    `earlier` is what the session had used before. The CLI's totals count the whole session.
+    """
     reply = Reply(diagnostic=text + stderr)
     result, malformed = None, False
     pending, usage = {}, {}
@@ -133,19 +156,7 @@ def parse_stream(text, stderr="", code=0, interrupted=False):
     reply.events += [tool_event(block) for block in pending.values()]
     totals = (result or {}).get("modelUsage")
     if isinstance(totals, dict) and totals:
-        # Every model the CLI used, so that a call it makes on its own is charged too.
-        def total(*names):
-            return sum(row.get(name) or 0 for row in totals.values() for name in names)
-
-        cached = total("cacheReadInputTokens")
-        reply.turns = [
-            dict(
-                input=total("inputTokens", "cacheCreationInputTokens") + cached,
-                cached_input_subset=cached,
-                output=total("outputTokens"),
-                reasoning_subset=total("thinkingTokens"),
-            )
-        ]
+        reply.turns = [less(spent(totals), earlier or {})]
     elif usage:
         # Without a result only the input is known. The estimator adds the missing output.
         def known(*names):
@@ -266,9 +277,9 @@ class Claude(Cli):
     def session(self, root, role, agent, endpoint=None):
         """Set up one try of a call: its command line, environment and workspace.
 
-        Only the workspace outlives the try. The CLI's configuration, settings and temporary files are
-        new each time. Both of their directories have a short path: the CLI names dozens of its own files
-        in every model call, and with a long temporary path it falls back to a shared one.
+        Only the workspace and a worker's session outlive the try. The CLI's configuration, settings and
+        temporary files are new each time. Both of their directories have a short path: the CLI names dozens of
+        its own files in every model call, and with a long temporary path it falls back to a shared one.
         """
         root = Path(root).resolve()
         work = root / "work"
@@ -290,9 +301,25 @@ class Claude(Cli):
             env = self.env(work, private, tmp, endpoint)
             if not endpoint:
                 self.check_login(env, work)
-            yield [str(self.binary), *self.command_line(role, settings, agent)], env, work
+            kept = None
+            if role == "worker":
+                kept = root / SESSION
+                kept.mkdir(mode=0o700, exist_ok=True)
+                (private / "config").mkdir(mode=0o700)
+                (private / "config" / "projects").symlink_to(kept)
+            yield [str(self.binary), *self.command_line(role, settings, agent, kept)], env, work
 
-    def command_line(self, role, settings, agent):
+    def counted(self, kept):
+        last = newest(kept, TALK)
+        for row in rows(last) if last else ():
+            if row.get("type") == "cost-state":
+                return dict(earlier=spent(row.get("modelUsage") or {}))
+        return {}
+
+    def command_line(self, role, settings, agent, kept=None):
+        """`kept` is the session folder of a worker. Without one the CLI saves nothing."""
+        last = kept and newest(kept, TALK)
+        saving = ["--resume", last.stem] if last else [] if kept else ["--no-session-persistence"]
         return [
             "--print",
             "--output-format",
@@ -304,7 +331,7 @@ class Claude(Cli):
             self.effort,
             "--json-schema",
             encode(schema(role)),
-            "--no-session-persistence",
+            *saving,
             "--strict-mcp-config",
             "--disable-slash-commands",
             "--restricted",

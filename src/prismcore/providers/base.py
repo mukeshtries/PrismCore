@@ -1,5 +1,8 @@
 """The request and reply contract shared by every provider, and the workspace helpers they use."""
 
+import base64
+import shutil
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -15,7 +18,9 @@ class Request:
     files: dict = field(default_factory=dict)  # Relative path -> content of the private workspace.
     artifact: str | None = None  # The file to read back after the call.
     agent: bool = False  # An agent works in the workspace with tools. Otherwise one tool-free call.
-    steps: int | None = None  # Commands and file edits one try may make. Set by the run. None: no limit.
+    kind: str | None = None  # Of a worker round: explore or optimize.
+    # The saved session that the agent goes on with. The state names it, and the run passes its files.
+    session: str | dict | None = None
 
 
 @dataclass
@@ -26,21 +31,22 @@ class Reply:
     artifact_error: str = ""  # Why no artifact was collected.
     events: list = field(default_factory=list)  # Recorded tool use. Never an error.
     workspace: str = ""  # The private directory the call ran in.
+    session: str | dict | None = None  # The files of a worker's session. The log holds only their name.
     error: str = ""
     refused: bool = False
     diagnostic: str = ""
     duration: float = 1.0
     fault: str = ""  # Empty on success. Otherwise a class from HELD or ENDED.
-    # Set by the run when it is ending for good, so nothing will continue this assignment.
-    export: bool = False
 
 
 # The assignment waits for a retry or a resume.
 HELD = ("transient", "limit", "auth", "interrupted")
-# The assignment is over. Trying the same request again would not help, or the run ended this call.
-ENDED = ("request", "timeout", "steps", "output")
+# The assignment is over. Trying the same request again would not help.
+ENDED = ("request", "output")
 # The model worked in these calls, whatever the result was worth. They prove that the provider works.
-ANSWERED = ("", "output", "steps")
+ANSWERED = ("", "output")
+# Where a worker's session is, beside its workspace. An agent cannot reach it there.
+SESSION = "session"
 
 
 def fault_of(reply):
@@ -59,7 +65,37 @@ def unstarted(request, root, **fields):
     reply = Reply(**fields)
     if request.artifact and root is not None:
         reply.artifact, reply.artifact_error = collect(request, Path(root) / "work")
+        reply.session = saved(Path(root) / SESSION)
     return reply
+
+
+def saved(folder):
+    """The files of a session as text, or None when there are none."""
+    files = sorted(path for path in folder.rglob("*") if path.is_file() and path.suffix != ".db-shm")
+    return {
+        str(path.relative_to(folder)): base64.b64encode(zlib.compress(path.read_bytes())).decode()
+        for path in files
+    } or None
+
+
+def reopen(request, folder):
+    """Make the session of this try ready. Returns whether an earlier try of the same call began one.
+
+    The agent goes on with a copy, so the saved session stays as it is. What an earlier try of the call
+    added to its copy is kept.
+    """
+    if folder.is_dir():
+        return True
+    # A rename is the last step, so a stopped run never leaves half a session.
+    partial = folder.with_name(f"{folder.name}.tmp")
+    shutil.rmtree(partial, ignore_errors=True)
+    partial.mkdir(mode=0o700, parents=True)
+    for name, data in (request.session or {}).items():
+        path = partial / name
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path.write_bytes(zlib.decompress(base64.b64decode(data)))
+    partial.rename(folder)
+    return False
 
 
 def prepare(request, work):

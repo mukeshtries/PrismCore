@@ -15,7 +15,10 @@ from tests.support import decisions, edit, offline, records, reply, workspaces
 
 
 def script(req, work, cancel):
+    """Only 1.1 has an idea in round 2. The others then combine it."""
     if req.role == "worker":
+        if req.actor == "1.1" and req.round > 1:
+            return edit(req, work, "[5,1,0]")
         return edit(req, work, "[5,0,0]" if req.actor.endswith("1") else "[0,5,0]")
     if req.role == "receiver":
         return reply(decisions(dict.fromkeys(records(work), "combine")))
@@ -27,7 +30,7 @@ class Recovery(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
         self.path = self.root / "run"
-        self.cfg = offline(k=2, depth=2, rounds=3, schedule="rounds", levels={1: [1]}, parallel=4)
+        self.cfg = offline(k=2, depth=2, tokens=2500, parallel=4, stall_rounds=99)
         self.provider = Scripted(script=script)
 
     def start(self, **kwargs):
@@ -36,15 +39,14 @@ class Recovery(unittest.TestCase):
     def test_pause_after_decision(self):
         first = self.start(pause_when=lambda s: s.calls["receiver"] >= 1)
         self.assertEqual(first["stop"], "paused")
-        self.assertEqual(first["calls"]["worker"], 4)
         after = Run.resume(self.path, provider=self.provider).execute()
         baseline = Run(self.root / "baseline", self.cfg, demo(), self.provider).execute()
         for name in ("calls", "trace", "winner", "decisions", "usage", "cache_hits"):
             self.assertEqual(after[name], baseline[name])
-        self.assertEqual(sum(row["reference"] is not None for row in after["trace"]), 4)
+        self.assertEqual(sum(row["reference"] is not None for row in after["trace"]), 3)
         # The pairing made before the pause reached the resumed worker's workspace.
         paired = [w for w in workspaces(Store(self.path)) if w["reference"]]
-        self.assertEqual(len(paired), 4)
+        self.assertEqual(len(paired), 3)
         for call in paired:
             self.assertEqual(call["files"]["reference/note.md"], "use the other approach")
             self.assertNotEqual(call["files"]["reference/candidate.json"], call["files"]["candidate.json"])
@@ -84,9 +86,9 @@ class Recovery(unittest.TestCase):
         thread.join()
         self.assertEqual(first["stop"], "paused")
         after = Run.resume(self.path, provider=self.provider, scorer=scorer).execute()
-        self.assertEqual(after["instance_evaluations"], 10)
-        self.assertEqual(scorer.count, 4)
-        self.assertEqual(after["calls"]["worker"], 12)
+        # Four different candidates with the initial one, and the final check.
+        self.assertEqual(scorer.count, 5)
+        self.assertEqual((after["stop"], after["instance_evaluations"]), ("tokens", 13))
         self.assertEqual(audit(self.path), after)
 
     def test_dirty_prefix_reconciliation_and_fork(self):
@@ -103,19 +105,18 @@ class Recovery(unittest.TestCase):
         with self.assertRaises(ValueError):
             fork(self.path, self.root / "child")
         report = Run.resume(self.path, provider=self.provider).execute()
-        self.assertEqual(report["instance_evaluations"], 10)
-        self.assertEqual(report["calls"]["worker"], 12)
+        self.assertEqual((report["stop"], report["instance_evaluations"]), ("tokens", 13))
         self.assertEqual(report, audit(self.path))
 
     def test_fork_and_identity(self):
         original = self.start(pause_when=lambda s: len(s.trace) >= 4)
         parent = (self.path / "events").read_bytes()
         child = self.root / "child"
-        fork(self.path, child, tokens=1000, schedule="off")
+        fork(self.path, child, tokens=900)
         result = Run.resume(child, provider=self.provider).execute()
         self.assertEqual(result["inherited"]["tokens"], original["usage"]["tokens"])
-        self.assertEqual(result["calls"]["receiver"], 0)
-        self.assertEqual(result["usage"]["tokens"], 800)
+        self.assertEqual(result["stop"], "tokens")
+        self.assertGreaterEqual(result["usage"]["tokens"], 900 - self.cfg.reserve)
         self.assertEqual((self.path / "events").read_bytes(), parent)
         self.assertEqual(audit(child), result)
         for config in (replace(self.cfg, seed=1), replace(self.cfg, model="other")):
@@ -131,7 +132,7 @@ class Recovery(unittest.TestCase):
             config=replace(self.cfg, effort="low"),
             approve="explicit effort change",
         ).execute()
-        self.assertEqual(changed["stop"], "rounds")
+        self.assertEqual(changed["stop"], "tokens")
         self.assertEqual(audit(self.path), changed)
 
     def test_readonly_and_tampering(self):
@@ -189,15 +190,15 @@ class Recovery(unittest.TestCase):
         with self.assertRaises(ValueError):
             Run.resume(self.path, provider=changed).execute()
         after = Run.resume(self.path, provider=changed, approve="compatible provider update").execute()
-        self.assertEqual(after["stop"], "rounds")
+        self.assertEqual(after["stop"], "tokens")
         self.assertEqual(after, audit(self.path))
 
     def test_fork_chains_and_manifest_identity(self):
         self.start(pause_when=lambda state: len(state.trace) >= 4)
         child = self.root / "branch"
-        fork(self.path, child, schedule="off", rounds=4)
+        fork(self.path, child, tokens=900)
         result = Run.resume(child, provider=self.provider).execute()
-        fork(child, self.root / "next", rounds=5)
+        fork(child, self.root / "next", tokens=800)
         grandchild = Run.resume(self.root / "next", provider=self.provider).execute()
         self.assertEqual(
             grandchild["inherited"]["tokens"], result["usage"]["tokens"] + result["inherited"]["tokens"]
@@ -238,12 +239,12 @@ class Recovery(unittest.TestCase):
                     return Reply(error="turn failed", fault="transient", refused=True, duration=0.01)
             return script(req, work, cancel)
 
-        cfg = offline(k=2, depth=1, rounds=1, schedule="off")
+        cfg = offline(k=2, depth=1, tokens=500)
         report = Run(self.path, cfg, demo(), Scripted(script=once)).execute()
         self.assertNotEqual(report["stop"], "invalid_direction")
-        self.assertEqual(report["stop"], "rounds")
+        self.assertEqual(report["stop"], "tokens")
         self.assertEqual(report["calls"]["root"], 2)
-        self.assertEqual(report["calls"]["worker"], 2)
+        self.assertGreaterEqual(report["calls"]["worker"], 2)
         self.assertEqual(audit(self.path), report)
 
     def test_usage_limit_pauses_after_the_first_refusal(self):
@@ -255,7 +256,7 @@ class Recovery(unittest.TestCase):
                 return Reply(error="usage limit", fault="limit", refused=True, duration=0.01)
             return script(req, work, cancel)
 
-        cfg = offline(k=2, depth=1, rounds=2, schedule="off", parallel=1)
+        cfg = offline(k=2, depth=1, parallel=1)
         report = Run(self.path, cfg, demo(), Scripted(script=limited)).execute()
         self.assertEqual(report["stop"], "paused")
         self.assertEqual(workers["n"], 1)
@@ -271,19 +272,21 @@ class Recovery(unittest.TestCase):
                 return Reply(error="turn failed", fault="transient", refused=True, duration=0.01)
             return script(req, work, cancel)
 
-        cfg = offline(k=2, depth=1, rounds=3, schedule="rounds", levels={1: [1]}, outage=0.3, backoff=0.05)
+        cfg = replace(self.cfg, outage=0.3, backoff=0.05)
         first = Run(
-            self.path, cfg, demo(), Scripted(script=flaky), pause_when=lambda s: len(s.trace) >= 2
+            self.path, cfg, demo(), Scripted(script=flaky), pause_when=lambda s: len(s.trace) >= 8
         ).execute()
         self.assertEqual(first["stop"], "paused")
         fail["on"] = True
         paused = Run.resume(self.path, provider=Scripted(script=flaky)).execute()
         self.assertEqual(paused["stop"], "paused")
-        self.assertEqual(paused["calls"]["worker"], first["calls"]["worker"])
+        # Refused tries cost nothing and end no round.
+        self.assertEqual(paused["usage"]["tokens"], first["usage"]["tokens"])
+        self.assertTrue(paused["held"])
         self.assertEqual([row["id"] for row in paused["trace"]], [row["id"] for row in first["trace"]])
         fail["on"] = False
         after = Run.resume(self.path, provider=Scripted(script=flaky)).execute()
-        self.assertEqual(after["stop"], "rounds")
+        self.assertEqual(after["stop"], "tokens")
         self.assertTrue(after["decisions"])
         self.assertTrue(any(row["reference"] for row in after["trace"]))
         self.assertEqual(audit(self.path), after)

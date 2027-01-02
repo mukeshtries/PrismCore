@@ -261,15 +261,13 @@ class Log:
             role=effect["role"],
             actor=effect["actor"],
             round=effect["round"],
+            kind=effect["kind"],
             began=args.get("began") or effect.get("began") or None,
             parent=effect["parent"],
             reference=effect["reference"],
             milestone=effect["milestone"],
             open=True,
         )
-        if effect.get("exchange"):
-            taken = effect["exchange"]
-            self.receive(now, taken["milestone"], taken["status"], taken["decisions"])
         if now["role"] == "worker":
             track = now["actor"]
             self.uses[track, now["parent"]] += 1
@@ -277,6 +275,7 @@ class Log:
                 dict(
                     track=track,
                     round=now["round"],
+                    kind=now["kind"],
                     call=call,
                     tokens=self.tokens,
                     parent=now["parent"],
@@ -329,12 +328,7 @@ class Log:
         if effect.get("evaluation"):
             call["artifact"] = effect["artifact"]
         if effect.get("stop"):
-            artifact, kept = effect.get("artifact"), effect.get("kept")
-            self.attempt(call, effect["stop"], artifact, kept, None, reason=effect.get("reason"))
-
-    def draft(self, args, effect):
-        """A version that was scored while its worker went on. It is no attempt of its own."""
-        self.evaluated(effect, self.calls[args["call"]])
+            self.attempt(call, effect["stop"], None, None, None, reason=effect.get("reason"))
 
     def settle(self, args, effect):
         eid, score = effect["evaluation"], effect["score"]
@@ -343,9 +337,7 @@ class Log:
         if eid.startswith("final-"):
             self.finals.append(score)
         elif call:
-            # The run keeps an earlier version of the round when it scored better than the last one.
-            artifact, kept = effect.get("artifact", call["artifact"]), effect.get("kept", eid)
-            self.attempt(call, effect["stop"], artifact, kept, effect["hit"])
+            self.attempt(call, effect["stop"], call["artifact"], eid, effect["hit"])
         else:
             self.candidates["initial"] = dict(score=score, artifact=self.initial, author="initial")
             self.seen[self.initial] = "initial"
@@ -401,13 +393,9 @@ class Log:
 
     def cross(self, triggered, call):
         for event in triggered:
-            self.triggers[event["time"]] = event.get("trigger")
+            self.triggers[event["time"]] = event["trigger"]
             for track, batch in event["batches"].items():
                 self.offers[track, event["time"]] = batch
-            self.dropped += sum(map(len, event.get("repeated", {}).values()))
-            if event.get("forked"):
-                # Fork-and-Flush: every branch goes on from the leader's state.
-                self.holds = dict.fromkeys(self.holds, self.holds[event["forked"]])
             self.snapshots.append(
                 dict(
                     milestone=event["time"],
@@ -455,6 +443,7 @@ class Log:
             dict(
                 track=call["actor"],
                 round=call["round"],
+                kind=call["kind"],
                 call=call["call"],
                 tokens=self.tokens if reply else None,
                 began=call["began"],
@@ -464,7 +453,6 @@ class Log:
                 completed=None if reply is None else not fault,
                 fault=fault or None,
                 error=clip(reply.get("error")) if reply else None,
-                timed_out=None if reply is None else fault == "timeout",
                 interrupted=None if reply is None else fault == "interrupted",
                 command_count=None if commands is None else len(commands),
                 failed_commands=failed,
@@ -518,7 +506,7 @@ class Log:
         )
 
     def receive(self, call, time, status, rows):
-        """One batch of offers, decided by the track's orchestrator or by a rule."""
+        """One batch of offers, decided by the track's orchestrator."""
         track = call["actor"]
         path = self.paths[track]
 
@@ -535,11 +523,6 @@ class Log:
             decisions = {row["slot"]: row for row in rows}
         actions = {slot: row["action"] for slot, row in decisions.items()}
         own = self.holds[track]
-        for slot in slots:
-            if actions.get(slot) == "adopt" and better(
-                self.metric, self.score(batch[slot]), self.score(self.holds[track])
-            ):
-                self.holds[track] = batch[slot]
         for slot in slots:
             offer = batch[slot]
             artifact = self.candidates[offer]["artifact"]
@@ -564,8 +547,6 @@ class Log:
                     offer_author=self.candidates[offer]["author"],
                     offer_score=self.score(offer),
                     offered_before=repeated,
-                    own_after=self.holds[track],
-                    own_after_score=self.score(self.holds[track]),
                 )
                 | {"try": call["number"]}
             )
@@ -599,6 +580,7 @@ class Log:
                 id=row["id"],
                 track=track,
                 round=call["round"],
+                kind=row["kind"],
                 call=call["call"],
                 tokens=row["tokens"],
                 parent=parent,
@@ -659,7 +641,8 @@ def directions(log):
                 best_score=log.score(log.holds.get(track)),
             )
         )
-    names = "track", "round", "call", "try", "tokens", "status", "score", "track_best", "track_best_score"
+    names = "track", "round", "kind", "call", "try", "tokens", "status", "score"
+    names += "track_best", "track_best_score"
     similarity = []
     for shot in log.snapshots:
         for a, b in combinations(shot["holds"], 2):
@@ -739,7 +722,7 @@ def exchanges(log):
                 next_score=score,
                 next_improved_track=following and following["improved_track"],
                 next_improved_run=following and following["improved_run"],
-                combine_change_from_own=difference(score, row["own_after_score"]) if combined else None,
+                combine_change_from_own=difference(score, row["own_score"]) if combined else None,
                 combine_change_from_offer=difference(score, row["offer_score"]) if combined else None,
                 combine_reference_only_lines=ref_only,
                 combine_retained_lines=retained,
@@ -785,7 +768,7 @@ def budget(log):
 
     roles = sorted({row["role"] for row in current})
     gains = [row for row in log.attempts if row["improved_run"]]
-    names = "id", "track", "round", "call", "try", "tokens", "score"
+    names = "id", "track", "round", "kind", "call", "try", "tokens", "score"
     return dict(
         segment=log.segment,
         total=total(current),
@@ -795,11 +778,7 @@ def budget(log):
             | dict(
                 roles={
                     role: total([r for r in current if r["track"] == track and r["role"] == role])
-                    for role in (
-                        ("worker", "receiver", "redirect")
-                        if any(r["track"] == track and r["role"] == "redirect" for r in current)
-                        else ("worker", "receiver")
-                    )
+                    for role in ("worker", "receiver", "redirect")
                 },
                 best_score=log.score(log.holds.get(track)),
             )
@@ -887,6 +866,7 @@ def summarize(run):
                 track=track,
                 attempts=len(attempts),
                 improvements=sum(bool(row["improved_track"]) for row in attempts),
+                optimize_rounds=sum(row["kind"] == "optimize" for row in attempts),
                 idle_rounds=log.idle[track],
                 best_score=log.score(log.holds.get(track)),
                 tokens=t_tokens,
@@ -899,6 +879,13 @@ def summarize(run):
         )
 
     outcomes = dict(Counter(row["outcome"] for row in log.attempts))
+    kinds = {}
+    for row in log.attempts:
+        of = kinds.setdefault(row["kind"], dict(rounds=0, improved_track=0, improved_run=0, tokens=0))
+        of["rounds"] += 1
+        of["improved_track"] += bool(row["improved_track"])
+        of["improved_run"] += bool(row["improved_run"])
+        of["tokens"] += row["cost"]
     progress = dict(Counter(row["progress"] for row in log.attempts if row["progress"]))
     recent_failures, seen_details = [], set()
     for row in reversed(log.attempts):
@@ -951,7 +938,7 @@ def summarize(run):
         slots=len(ex_rows),
         unserved=len(ex["unserved"]),
         repeated_offers=sum(bool(row["offered_before"]) for row in ex_rows),
-        dropped_offers=ex.get("dropped", 0),
+        dropped_offers=ex["dropped"],
         triggers=dict(Counter(row["trigger"] for row in ex_rows if row["trigger"])),
         actions=actions,
         combines=dict(
@@ -983,8 +970,6 @@ def summarize(run):
             model=cfg.get("model"),
             harness=cfg.get("harness"),
             provider=log.header.get("provider"),
-            profile=cfg.get("profile_name"),
-            method=cfg.get("method"),
             stop=log.stop,
             metric=log.metric,
             initial_score=initial,
@@ -999,6 +984,7 @@ def summarize(run):
         ),
         roles=roles,
         tracks=tracks,
+        kinds=kinds,
         outcomes=outcomes,
         progress=progress,
         recent_failures=recent_failures,
@@ -1017,7 +1003,7 @@ def format_summary(data):
     stale = ov["tokens_since_last_improvement"]
     stale_text = "n/a" if stale is None else f"{stale:,}"
     lines = [
-        f"Run {ov['run']} | {ov['profile']}/{ov['method']} | {ov['harness']}:{ov['model']} | stop={ov['stop']}",
+        f"Run {ov['run']} | {ov['harness']}:{ov['model']} | stop={ov['stop']}",
         f"Score ({ov['metric']}): {ov['initial_score']} -> {ov['best_score']}{speedup} | "
         f"attempts={ov['attempts']} improvements={ov['improvements']}",
         f"Tokens: {ov['tokens']:,} | since_last_improvement={stale_text}"
@@ -1029,6 +1015,12 @@ def format_summary(data):
             for role, row in data["roles"].items()
         ]
         lines.append("Roles: " + ", ".join(parts))
+    if data["kinds"]:
+        parts = [
+            f"{kind}={row['rounds']} ({row['improved_track']} track gains, {row['tokens']:,} tokens)"
+            for kind, row in sorted(data["kinds"].items())
+        ]
+        lines.append("Rounds: " + ", ".join(parts))
     if data["outcomes"]:
         parts = [f"{k}={v}" for k, v in sorted(data["outcomes"].items())]
         lines.append("Outcomes: " + ", ".join(parts))
@@ -1043,6 +1035,7 @@ def format_summary(data):
             sec = "n/a" if row["avg_seconds"] is None else f"{row['avg_seconds']:.1f}s"
             lines.append(
                 f"  {row['track']}: best={row['best_score']} rounds={row['attempts']} "
+                f"optimize={row['optimize_rounds']} "
                 f"gains={row['improvements']} idle={row['idle_rounds']} "
                 f"tok/rnd={tok} edits/rnd={ver} cmds/rnd={cmd} sec/rnd={sec}"
             )
@@ -1072,7 +1065,7 @@ def format_summary(data):
             f"(track_gains={cb['improved_track']}, retained>=3={cb['retained_material']}) | "
             f"receivers={rv['calls']} (inspected_code={inspected})"
         )
-    if data.get("redirections"):
+    if data["redirections"]:
         lines.append(f"Redirections ({len(data['redirections'])}):")
         for row in data["redirections"]:
             seed = f"seed={row['seed']}" + (f" ({row['seed_id']})" if row.get("seed_id") else "")

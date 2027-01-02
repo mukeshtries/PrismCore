@@ -1,4 +1,4 @@
-"""Trusted driver for the FrontierCS problems of the paper (github.com/FrontierCS/Frontier-CS).
+"""Trusted driver for the FrontierCS problems (github.com/FrontierCS/Frontier-CS).
 
 The candidate is a C++17 program that reads one test case and prints a solution. It is compiled and
 run only in the sandbox. The benchmark's own checker reads its output. The score is the mean over all

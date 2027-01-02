@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 import unittest
+from itertools import count
 from pathlib import Path
 from unittest.mock import patch
 
@@ -20,7 +21,7 @@ from prismcore.providers.cli import LoginError
 from prismcore.runtime.engine import Run, audit
 from prismtrace.serialization import encode
 from prismtrace.storage import Store
-from tests.support import PREFIX, PYTHON, live, nested_sandbox, offline
+from tests.support import ANALYSIS, PREFIX, PYTHON, check_sessions, live, nested_sandbox, offline, rounds
 
 MODEL = "claude-sonnet-5-6"
 MODEL_USAGE = {
@@ -208,7 +209,7 @@ class Login(unittest.TestCase):
     def test_a_login_lost_during_a_run_pauses_it(self):
         provider = self.provider(dict(loggedIn=False, authMethod="none", apiProvider="firstParty"))
         report = Run(self.root / "run", live(), demo(), provider).execute()
-        self.assertEqual((report["stop"], report["calls"]["worker"]), ("paused", 1))
+        self.assertEqual((report["stop"], report["calls"]["recon"]), ("paused", 1))
         self.assertEqual([row["fault"] for row in report["held"]], ["auth"])
         self.assertIn("claude auth login", report["held"][0]["reason"])
         self.assertEqual((report["usage"]["tokens"], report["trace"]), (0, []))
@@ -216,9 +217,9 @@ class Login(unittest.TestCase):
         self.assertEqual(report, audit(self.root / "run"))
 
     def test_the_harness_picks_the_adapter(self):
-        settings = SCRIPTED | dict(live=True, model=MODEL, tokens=100)
+        settings = SCRIPTED | dict(live=True, model=MODEL, tokens=100, ordered=False)
         for harness in ("codex", "claude", "cursor"):
-            cfg = Config.profile("custom", harness=harness, **settings)
+            cfg = Config.build(harness=harness, **settings)
             self.assertEqual(type(backend(cfg, demo())).__name__.lower(), harness)
 
     def test_an_endpoint_is_local(self):
@@ -250,17 +251,22 @@ class RealClaude(unittest.TestCase):
         ][0]
 
     def work(self, payload):
-        """Every role's answer. Each track writes one candidate of its own, or its offers would be repeats."""
+        """Every role's answer. Each track writes its own code, or its offers would be repeats.
+
+        Its second round improves its first version, which is an idea for the other track.
+        """
         role = self.role(payload)
-        if role == "directions":
+        if role in ("directions", "bottlenecks"):
             return self.respond(payload)
         if role == "decisions":
             slots = encode(payload["messages"]).split("Slots: ", 1)[1].split("\\n")[0].split(", ")
             rows = [dict(slot=slot, action="ignore", reason="fit", note=None) for slot in slots]
             return [messages.finish(decisions=rows)]
         if not messages.results(payload):
-            code = "[5,5,4]" if "array 2" in encode(payload["messages"]) else "[5,5,3]"
-            return [messages.tool(1, "Bash", command=f"echo '{code}' > candidate.json")]
+            prompt = encode(payload["messages"])
+            last = 4 if "array 2" in prompt else 3
+            middle = 4 if "```\\n[0,0,0]\\n" in prompt else 5
+            return [messages.tool(1, "Bash", command=f"echo '[5,{middle},{last}]' > candidate.json")]
         return [messages.finish(summary="moved", change="to the target")]
 
     def test_the_installed_cli_reports_each_login(self):
@@ -280,39 +286,32 @@ class RealClaude(unittest.TestCase):
                     with provider.session(self.root, "root", False):
                         pass
 
-    def test_a_round_past_its_steps_is_cut_off(self):
-        def respond(payload):
-            done = len(messages.results(payload))
-            return self.work(payload) if not done else [messages.tool(done + 1, "Bash", command="echo again")]
-
-        with messages.serve(respond) as server:
-            cfg = Config.profile("solo", rounds=1, model=MODEL, round_steps=12)
-            report = Run(self.root / "run", cfg, demo(), self.ready(server)).execute()
-        self.assertEqual((report["stop"], report["winner"]["artifact"]), ("rounds", "[5,5,3]\n"))
-        self.assertEqual(report["winner"]["summary"], "stopped after 12 steps")
-        self.assertEqual(report, audit(self.root / "run"))
-
     def test_a_dropped_connection_is_retried_in_the_same_workspace(self):
         seen = []
 
         def respond(payload):
+            if self.role(payload) == "bottlenecks":
+                return self.respond(payload)
             # The first try edits the candidate. Its next request loses the connection.
             seen.append(payload)
             if len(seen) == 2:
                 return "drop"
             if len(seen) < 3:
                 return self.work(payload)
-            if not messages.results(payload):
-                return [messages.tool(1, "Bash", command="cat candidate.json")]
-            self.assertIn("[5,5,3]", messages.results(payload)[0])
+            # The second try goes on in the session of the first, which holds one result.
+            if len(seen) == 3:
+                return [messages.tool(2, "Bash", command="cat candidate.json")]
+            self.assertIn("[5,4,3]", messages.results(payload)[-1])
             return [messages.finish(summary="kept", change="nothing more")]
 
         with messages.serve(respond) as server:
-            cfg = Config.profile("solo", rounds=1, model=MODEL)
-            report = Run(self.root / "run", cfg, demo(), self.ready(server)).execute()
+            with rounds(1):
+                report = Run(
+                    self.root / "run", offline("solo", model=MODEL), demo(), self.ready(server)
+                ).execute()
             self.assertEqual(server.unexpected, [])
-        self.assertEqual((report["stop"], report["calls"]["worker"], len(seen)), ("rounds", 2, 4))
-        self.assertEqual((report["winner"]["artifact"], report["winner"]["summary"]), ("[5,5,3]\n", "kept"))
+        self.assertEqual((report["calls"]["worker"], len(report["trace"]), len(seen)), (2, 1, 4))
+        self.assertEqual((report["winner"]["artifact"], report["winner"]["summary"]), ("[5,4,3]\n", "kept"))
         self.assertEqual(report["failed_attempts"], 0)
         self.assertEqual(report, audit(self.root / "run"))
 
@@ -320,13 +319,13 @@ class RealClaude(unittest.TestCase):
         down = False
 
         def respond(payload):
-            if down and self.role(payload) != "directions":
+            if down and self.role(payload) not in ("directions", "bottlenecks"):
                 return 529, "overloaded_error", "Overloaded"
             return self.work(payload)
 
-        with messages.serve(respond) as server:
-            cfg = dict(k=2, depth=1, rounds=3, schedule="rounds", levels={1: [1]}, ordered=False, outage=3)
-            cfg, path = offline(model=MODEL, **cfg), self.root / "run"
+        with messages.serve(respond) as server, rounds(4):
+            cfg = offline(k=2, depth=1, stall_rounds=99, ordered=False, outage=3, model=MODEL)
+            path = self.root / "run"
             provider = self.ready(server)
             first = Run(path, cfg, demo(), provider, pause_when=lambda s: len(s.trace) >= 2).execute()
             self.assertEqual(first["stop"], "paused")
@@ -345,8 +344,8 @@ class RealClaude(unittest.TestCase):
             down = False
             after = Run.resume(path, provider=provider).execute()
             self.assertEqual(server.unexpected, [])
-        self.assertEqual((after["stop"], after["held"], after["failed_attempts"]), ("rounds", [], 0))
-        self.assertEqual(len(after["trace"]), 6)
+        self.assertEqual((after["held"], after["failed_attempts"]), ([], 0))
+        self.assertEqual(len(after["trace"]), 8)
         self.assertTrue(after["decisions"])
         self.assertEqual(after, audit(path))
 
@@ -354,7 +353,7 @@ class RealClaude(unittest.TestCase):
         with messages.serve(
             lambda payload: (429, "rate_limit_error", "You have hit your usage limit")
         ) as server:
-            cfg = Config.profile("solo", rounds=2, model=MODEL)
+            cfg = offline("solo", model=MODEL)
             report = Run(self.root / "run", cfg, demo(), self.ready(server)).execute()
             self.assertEqual(len(server.requests), 1)
         self.assertEqual((report["stop"], report["trace"], report["usage"]["tokens"]), ("paused", [], 0))
@@ -362,6 +361,8 @@ class RealClaude(unittest.TestCase):
 
     def respond(self, payload):
         tools = messages.tools(payload)
+        if self.role(payload) == "bottlenecks":
+            return [messages.finish(**ANALYSIS)]
         if not tools - ANSWER:
             rows = [
                 dict(representation=f"array {n}", construction="build", improvement="search") for n in (1, 2)
@@ -384,12 +385,12 @@ class RealClaude(unittest.TestCase):
     def test_a_run_through_the_real_cli(self):
         (self.root / "secret.txt").write_text("TOP SECRET\n")
         (self.root / "CLAUDE.md").write_text("PARENT RULES\n")
-        with messages.serve(self.respond) as server:
-            cfg = offline(k=2, depth=1, rounds=1, schedule="off", model=MODEL, ordered=False)
+        with messages.serve(self.respond) as server, rounds(1):
+            cfg = offline(k=2, depth=1, model=MODEL, ordered=False)
             report = Run(self.root / "run", cfg, demo(), self.ready(server)).execute()
             self.assertEqual(server.unexpected, [])
-        self.assertEqual(report["calls"], dict(root=1, group=0, worker=2, receiver=0))
-        self.assertEqual((report["failed_attempts"], report["stop"]), (0, "rounds"))
+        calls = {role: count for role, count in report["calls"].items() if count}
+        self.assertEqual((calls, report["failed_attempts"]), (dict(recon=1, root=1, worker=2), 0))
         self.assertEqual(report["winner"]["artifact"], "[5,5,3]")
         self.assertEqual(report, audit(self.root / "run"))
         for reply in [r for r in self.replies(self.root / "run") if r["artifact"] is not None]:
@@ -417,6 +418,18 @@ class RealClaude(unittest.TestCase):
             # The toolchain brings a working python3. The placeholders of macOS do not run.
             self.assertEqual("do not run here: `cc`" in text, agent)
 
+    def test_an_optimize_round_goes_on_in_the_saved_session(self):
+        number = count(1)
+        check_sessions(
+            self,
+            messages.serve,
+            self.ready,
+            MODEL,
+            seen=lambda payload: encode(payload["messages"]),
+            shell=lambda command: [messages.tool(next(number), "Bash", command=command)],
+            finish=lambda **body: [messages.finish(**body)],
+        )
+
     def test_refusals_keep_their_class_and_cost_nothing(self):
         answers = {
             "limit": (429, "rate_limit_error", "You have hit your usage limit"),
@@ -442,8 +455,9 @@ class RealClaude(unittest.TestCase):
     def test_an_interrupted_call_stops_its_commands_and_resumes_in_its_workspace(self):
         def respond(payload):
             if resumed:
-                steps = [messages.tool(1, "Bash", command="cat candidate.json"), messages.finish(**answer)]
-                return [steps[len(messages.results(payload))]]
+                # The stopped command counts as one result.
+                steps = [messages.tool(2, "Bash", command="cat candidate.json"), messages.finish(**answer)]
+                return [steps[len(messages.results(payload)) - 1]]
             return [messages.tool(1, "Bash", command="echo '[1,1,1]' > candidate.json; sleep 60; touch late")]
 
         resumed, answer = False, dict(summary="s", change="c")
@@ -474,10 +488,12 @@ class RealClaude(unittest.TestCase):
             resumed = True
             reply = provider.call(request, threading.Event(), root)
             self.assertEqual((reply.error, reply.body, reply.artifact), ("", answer, "[1,1,1]\n"))
-            self.assertIn("[1,1,1]", messages.results(server.requests[-1])[0])
+            self.assertIn("[1,1,1]", messages.results(server.requests[-1])[1])
             # The new prompt shows the edited file, not the one the call began with.
-            self.assertIn(encode("```\n[1,1,1]\n")[1:-1], encode(server.requests[-1]))
-            self.assertNotIn("[0,0,0]", encode(server.requests[-1]))
+            shown = [encode(message) for message in server.requests[-1]["messages"]]
+            shown = [message for message in shown if "# Small files" in message][-1]
+            self.assertIn(encode("```\n[1,1,1]\n")[1:-1], shown)
+            self.assertNotIn("[0,0,0]", shown)
             self.assertFalse((root / "work" / "late").exists())
         self.assertEqual([path for path in scratch if Path(path).exists()], [])
 

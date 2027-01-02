@@ -6,8 +6,8 @@ import unittest
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from prismcore.config import Config
 from prismcore.evaluation.task import Task, load
+from prismcore.orchestration.policy import EXPLORE, OPTIMIZE, Policy, SpeculativeBranch
 from prismcore.orchestration.search import Candidate, Track, decide
 from prismcore.providers.scripted import Scripted
 from prismcore.runtime.engine import Run, audit
@@ -15,11 +15,11 @@ from prismcore.workers.worker import Context, Worker
 from prismtrace.serialization import parse
 from prismtrace.storage import Store
 from tests import EXAMPLES
-from tests.support import decisions, edit, offline, records, reply, workspaces
+from tests.support import decisions, edit, offline, records, reply, rounds, workspaces
 from tests.test_workspace import Lines
 
 WAY = re.compile(r"WAY<[\d.]*>")
-WORKER = {"id", "score", "status", "summary", "change", "owner"}
+WORKER = {"id", "kind", "score", "status", "summary", "change", "owner"}
 RECEIVER = {"id", "score", "status", "summary", "change", "author", "direction", "slot", "gain"}
 
 
@@ -30,6 +30,11 @@ def way(name):
 def candidate(name, score, code=None):
     text = code or f"{score}\ncode of {name}\n"
     return Candidate(f"{name}:1", text, score, name, way(name), f"summary {name}", f"change {name}", [])
+
+
+def assigned(context, track, kind=EXPLORE, policy=None):
+    """The request of the track's next round, and the two candidates it is about."""
+    return Worker(context).assignment(track, {}, policy or Policy(offline(), "min"), kind)
 
 
 def kernel(root):
@@ -72,6 +77,8 @@ class Views(unittest.TestCase):
 
     def check(self, name, task):
         def script(req, work, cancel):
+            if req.role == "recon":
+                return None
             if not req.agent:
                 prefix = "" if req.role == "root" else req.actor + "."
                 return reply({"directions": [way(f"{prefix}{n}") for n in (1, 2)]})
@@ -80,13 +87,15 @@ class Views(unittest.TestCase):
                 best = min(offers, key=lambda slot: (offers[slot]["score"], slot))
                 return reply(decisions({s: "combine" if s == best else "ignore" for s in offers}, "NOTE"))
             value = float((work / req.artifact).read_text().splitlines()[0])
-            step = sum(map(int, req.actor.split(".")))
+            # Only 2.2 goes on gaining, so the other tracks look at its idea and combine it.
+            step = sum(map(int, req.actor.split("."))) if req.round == 1 or req.actor == "2.2" else 0
             return edit(req, work, f"{value - step}\nby {req.actor}:{req.round}\n")
 
-        cfg = offline(k=2, depth=2, rounds=3, schedule="rounds", levels={1: [1], 2: [2]})
+        cfg = offline(k=2, depth=2, stall_rounds=99, combine_grace=0, speculative_grace=0)
         path = self.root / name
-        report = Run(path, cfg, task, Scripted(script=script), scorer=Lines()).execute()
-        self.assertEqual((report["stop"], report["failed_attempts"]), ("rounds", 0))
+        with rounds(5):
+            report = Run(path, cfg, task, Scripted(script=script), scorer=Lines()).execute()
+        self.assertEqual(report["failed_attempts"], 0)
         self.assertEqual(report, audit(path))
         store = Store(path)
 
@@ -126,8 +135,8 @@ class Views(unittest.TestCase):
         task = routes()
         track = Track("1.1", way("1.1"), candidate("1.1", 50))
         self.assertEqual(decide(track, batch, decisions(actions, "Move X."), metric), "combine")
-        request, start, reference, note = Worker(Context(task)).assignment(track, {})
-        self.assertEqual(note, "Move X.")
+        request, start, reference = assigned(Context(task), track)
+        self.assertEqual(request.files["reference/note.md"], "Move X.")
         self.assertEqual(request.files["route.txt"], start.artifact)
         self.assertEqual(request.files["reference/route.txt"], reference.artifact)
         row = parse(request.files["reference/record.json"])
@@ -156,49 +165,87 @@ class Views(unittest.TestCase):
                 )
                 self.assertEqual(self.combined({"1.2": "combine"}, batch, metric), expected)
 
-    def test_an_adopted_candidate_is_ours(self):
-        actions = {"1.2": "adopt", "2.1": "combine"}
-        for offered, expected in (
-            (45, ("1.2:1", "2.1:1", "OURS", "OFFER")),
-            (30, ("2.1:1", "1.2:1", "OFFER", "OURS")),
-        ):
-            with self.subTest(offered=offered):
-                batch = {"1.2": candidate("1.2", 40), "2.1": candidate("2.1", offered)}
-                self.assertEqual(self.combined(actions, batch), expected)
+    def test_a_version_taken_over_in_a_redirect_is_ours(self):
+        track = Track("1.1", way("1.1"), candidate("1.1", 50))
+        track.record(candidate("1.2", 40), "min", imported=True)
+        decide(track, {"2.1": candidate("2.1", 45)}, decisions({"2.1": "combine"}), "min")
+        request, start, reference = assigned(Context(routes()), track)
+        self.assertEqual((start.id, reference.id), ("1.2:1", "2.1:1"))
+        self.assertIn("- `route.txt` is OURS, your track's best candidate.", request.prompt)
 
-    def test_every_worker_prompt_is_one_instruction(self):
-        worker = Worker(Context(routes()))
-        combining = Track("1.1", way("1.1"), candidate("1.1", 50))
+    def test_an_explore_prompt_is_about_one_idea(self):
+        combining, branching = (Track("1.1", way("1.1"), candidate("1.1", 50)) for _ in range(2))
         decide(combining, {"1.2": candidate("1.2", 40)}, decisions({"1.2": "combine"}, "Move X."), "min")
-        for name, track, expected in (
-            ("ordinary", Track("1.1", way("1.1"), candidate("1.1", 50)), "- Representation: "),
-            ("combination", combining, "# Combination"),
-            ("no direction", Track("1", None, candidate("1", 50)), "None. The task statement is your only"),
+        policy = Policy(offline(), "min")
+        policy.speculative["1.1"] = SpeculativeBranch(
+            candidate("1.1", 60, "60\nhalf\n"), 2, "rewrite", "1.1:1"
+        )
+        new = "Choose one new idea: a single change that you can state in one sentence."
+        for name, track, policy, direction, idea in (
+            ("new", Track("1.1", way("1.1"), candidate("1.1", 50)), None, "- Representation: ", new),
+            ("no direction", Track("1", None, candidate("1", 50)), None, "None. The task statement is", new),
+            ("combination", combining, None, "- Representation: ", "combine these two candidates into one"),
+            ("branch", branching, policy, "- Representation: ", "continue the unfinished rewrite"),
         ):
             with self.subTest(name):
-                prompt = worker.assignment(track, {})[0].prompt
-                self.assertIn(expected, prompt)
-                self.assertEqual("# Combination" in prompt, name == "combination")
-                self.assertNotRegex(prompt, r"\{\w*\}")
-                first = "Produce the best-scoring valid version of `route.txt` that you can. "
+                prompt = assigned(Context(routes()), track, policy=policy)[0].prompt
+                first = "Try one idea that could make `route.txt` score better, and then stop. "
                 self.assertTrue(prompt.startswith(first + "For this task, lower scores are better.\n"))
+                self.assertIn(direction, prompt)
+                # Every round has exactly one idea: a new one, or one that was chosen for it.
+                self.assertIn(idea, prompt)
+                self.assertEqual(new in prompt, idea == new)
+                self.assertEqual(prompt.count("Your idea is already chosen: "), idea != new)
+                self.assertRegex(prompt, r"(?i)one idea")
+                self.assertIn("you may fix this idea and nothing else", prompt)
+                self.assertIn("Give up after about three failed attempts.", prompt)
+                self.assertIn("Stop, whether the result is better or worse", prompt)
+                self.assertIn("Never start a second idea", prompt)
+                self.assertNotRegex(prompt, r"\{\w*\}")
                 # Only an assigned direction is explained.
                 self.assertEqual("This is your track's approach." in prompt, name != "no direction")
-                self.assertIn("the file may already hold its unfinished edits", prompt)
-                # How long a round lasts is the run's decision, so the prompt says nothing about it.
-                self.assertNotRegex(prompt, r"(?i)keep going|later round, so|stopped after|commands and file")
-                self.assertIn("must be correct under the task's rules", prompt)
-                self.assertNotRegex(
-                    prompt, r"(?i)one idea|tune (it|them) once|\b(two|three) tries|once and stop"
-                )
-                self.assertIn('add `--score "COMMAND"`', prompt)
                 self.assertIn("- `route.txt`: 2 lines", prompt)
                 self.assertEqual("- `reference/route.txt`: 2 lines" in prompt, name == "combination")
+                self.common(prompt)
+
+    def test_an_optimize_prompt_is_five_loops_on_the_best_version(self):
+        best = replace(candidate("1.1", 50), session="saved")
+        track = Track("1.1", way("1.1"), best)
+        request, parent, reference = assigned(Context(routes()), track, OPTIMIZE)
+        self.assertEqual((request.kind, request.session), (OPTIMIZE, "saved"))
+        self.assertEqual((parent, reference), (best, None))
+        self.assertEqual(request.files["route.txt"], best.artifact)
+        prompt = request.prompt
+        self.assertTrue(prompt.startswith("Improve your own version of `route.txt` in exactly 5 small loops"))
+        for part in (
+            "Then do this exactly 5 times:",
+            "1. Make one change to the version you have.",
+            "If the score is better, keep the change. If it is equal or worse",
+            "undo it completely",
+            "After loop 5, stop",
+            "(`1.1:1`), with an official score of 50",
+            "the 5 loops in order, each with the change, its score, and whether you kept or undid it",
+        ):
+            self.assertIn(part, prompt)
+        self.assertNotRegex(prompt, r"\{\w*\}")
+        # The agent already knows its direction, and a new idea is not its task.
+        self.assertNotRegex(prompt, r"(?i)WAY<|new idea|one idea")
+        self.common(prompt)
+
+    def common(self, prompt):
+        """What both kinds of round are told."""
+        self.assertIn(routes().public, prompt)
+        self.assertIn("must be correct under the task's rules", prompt)
+        self.assertIn("gives it one official score", prompt)
+        self.assertIn("Say what failed and why", prompt)
+        self.assertIn("This task has no scoring command, so measure the score yourself", prompt)
+
+    def test_both_kinds_name_the_scoring_command(self):
         scored = Context(replace(routes(), score=["python3", "check.py"]))
-        self.assertIn(
-            "It scores with `python3 check.py`.",
-            scored.worker(combining, combining.best).prompt,
-        )
+        track = Track("1.1", way("1.1"), candidate("1.1", 50))
+        for kind in (EXPLORE, OPTIMIZE):
+            prompt = assigned(scored, track, kind)[0].prompt
+            self.assertIn("Run `python3 check.py`. It prints the score as its last line.", prompt)
         for score in ([], "check.py", [1], [""]):
             with self.assertRaisesRegex(ValueError, "score"):
                 replace(routes(), score=score)
@@ -235,7 +282,7 @@ class Views(unittest.TestCase):
         self.assertIn("OURS", receiver.prompt)
         self.assertIn("OFFER", receiver.prompt)
         decide(track, batch, decisions({"2.1": "combine"}), "min")
-        worker = Worker(context).assignment(track, {})[0]
+        worker = assigned(context, track)[0]
         self.assertEqual(set(parse(worker.files["reference/record.json"])), WORKER)
         for line in worker.files["context/attempts.jsonl"].splitlines():
             self.assertLessEqual(set(parse(line)), WORKER)
@@ -251,16 +298,16 @@ class Views(unittest.TestCase):
         def start(name, cfg, task):
             return Run(self.root / name, cfg, task, Scripted(script=script), scorer=Lines()).execute()
 
-        tree = offline(k=2, depth=1, rounds=1, schedule="off")
+        tree = offline(k=2, depth=1, tokens=400)
         undeclared = replace(routes(), statement=None)
         with self.assertRaisesRegex(ValueError, "statement"):
             start("undeclared", tree, undeclared)
         self.assertEqual(calls, [])
         self.assertFalse((self.root / "undeclared").exists())
         # A run without orchestrators has no role that needs the declaration.
-        self.assertEqual(start("solo", Config.profile("solo", rounds=1), undeclared)["stop"], "rounds")
+        self.assertEqual(start("solo", offline("solo", tokens=300), undeclared)["stop"], "tokens")
         # An empty list is a declaration: the statement stands on its own.
-        self.assertEqual(start("empty", tree, replace(routes(), statement=[]))["stop"], "rounds")
+        self.assertEqual(start("empty", tree, replace(routes(), statement=[]))["stop"], "tokens")
         root = next(req for req in calls if req.role == "root")
         self.assertNotIn("CONTENT OF", root.prompt)
         for statement in (["missing.md"], ["map.csv", "map.csv"], "map.csv", [1]):

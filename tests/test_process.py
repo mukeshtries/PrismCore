@@ -40,7 +40,19 @@ from prismcore.runtime.engine import Run, audit
 from prismcore.workers.protocol import schema
 from prismtrace.storage import Store
 from tests import EXAMPLES, responses
-from tests.support import PER_INSTANCE, PREFIX, PYTHON, external, nested_sandbox, offline, stub, workspaces
+from tests.support import (
+    ANALYSIS,
+    PER_INSTANCE,
+    PREFIX,
+    PYTHON,
+    check_sessions,
+    external,
+    nested_sandbox,
+    offline,
+    rounds,
+    stub,
+    workspaces,
+)
 
 STUB = r"""
 cfg = pathlib.Path(sys.argv[sys.argv.index('--output-schema') + 1])
@@ -376,7 +388,7 @@ class Adapter(unittest.TestCase):
         self.assertFalse(Codex("model", "high").simulated)
 
     def test_chatgpt_only(self):
-        cfg = Config.profile(
+        cfg = Config.build(
             "solo",
             live=True,
             model="example",
@@ -529,8 +541,8 @@ class Adapter(unittest.TestCase):
                 else:
                     self.assertEqual(set(env), private | {"SSL_CERT_FILE"})
                     self.assertEqual(env["SSL_CERT_FILE"], "/private/etc/ssl/cert.pem")
-            # Only the workspace outlives a try. The saved login itself is untouched.
-            self.assertEqual([p.name for p in root.iterdir()], ["work"])
+            # The workspace outlives a try, and so does a worker's session. The saved login is untouched.
+            self.assertEqual({p.name for p in root.iterdir()}, {"work", "session"} if agent else {"work"})
             self.assertEqual(provider.auth.read_text(), "fake login")
 
     def test_agent_heredocs_use_the_workspace(self):
@@ -614,9 +626,8 @@ class Evaluators(unittest.TestCase):
         self.assertEqual([row["score"] for row in result.feedback], [1, 1, 0, 1, 1])
         self.assertEqual((result.status, result.score), ("ok", 0.8))
         # The same result through a run: the candidate is eligible and wins with the mean.
-        report = Run(
-            self.root / "run", Config.profile("solo", rounds=1), task, Scripted(), scorer=scorer
-        ).execute()
+        with rounds(1):
+            report = Run(self.root / "run", offline("solo"), task, Scripted(), scorer=scorer).execute()
         self.assertEqual((report["winner"]["score"], report["winner"]["status"]), (0.8, "ok"))
         self.assertEqual(report, audit(self.root / "run"))
 
@@ -716,7 +727,8 @@ class Kernel(unittest.TestCase):
 
     def test_run_scores_the_kernel(self):
         with tempfile.TemporaryDirectory() as tmp:
-            cfg = Config.profile("solo", rounds=1)
+            # The analysis and two rounds use up the budget.
+            cfg = offline("solo", tokens=300)
             report = Run(Path(tmp) / "run", cfg, self.task, Scripted(), scorer=self.scorer).execute()
             self.assertEqual(report["winner"]["score"], 147734)
             self.assertEqual(report["final_score"], 147734)
@@ -727,8 +739,6 @@ class Kernel(unittest.TestCase):
                 | {
                     "context/feedback.json",
                     "context/attempts.jsonl",
-                    "context/tune.py",
-                    "context/tune.json",
                     "score.py",
                 },
             )
@@ -779,6 +789,8 @@ class RealCli(unittest.TestCase):
         self.secret.write_text("TOP SECRET\n")
 
     def respond(self, payload):
+        if responses.role(payload) == "bottlenecks":
+            return [responses.message(ANALYSIS)]
         if responses.role(payload) == "directions":
             rows = [
                 dict(representation=f"array {n}", construction="build", improvement="search") for n in (1, 2)
@@ -805,11 +817,12 @@ class RealCli(unittest.TestCase):
         return provider
 
     def test_worker_round_through_the_real_cli(self):
-        with responses.serve(self.respond) as server:
-            cfg = offline(k=2, depth=1, rounds=1, schedule="off", model=MODEL, ordered=False)
+        with responses.serve(self.respond) as server, rounds(1):
+            cfg = offline(k=2, depth=1, model=MODEL, ordered=False)
             report = Run(self.root / "run", cfg, demo(), self.provider(server)).execute()
             self.assertEqual(server.authorized, 0)
-        self.assertEqual(report["calls"], dict(root=1, group=0, worker=2, receiver=0))
+        calls = {role: count for role, count in report["calls"].items() if count}
+        self.assertEqual(calls, dict(recon=1, root=1, worker=2))
         self.assertEqual(report["failed_attempts"], 0)
         # The edited artifact was read back and scored by the evaluator.
         # [5,5,3] is 3, 3 and 0 away from the three training targets.
@@ -839,45 +852,42 @@ class RealCli(unittest.TestCase):
         for finding in report["access_audit"]:
             self.assertIn(str(self.secret), finding["command"])
             self.assertIn(f"names {self.secret}", finding["evidence"])
-        self.assertEqual(report["stop"], "rounds")
         self.assertEqual(report, audit(self.root / "run"))
         # What the model was sent: the workspace instructions, no repository instructions, no extra tools.
         for payload in server.requests:
             text = json.dumps(payload)
             self.assertNotIn("Contributor instructions", text)
             shown = json.dumps("`candidate.json`:\n\n```\n[0,0,0]\n```")[1:-1]
-            self.assertEqual(shown in text, responses.role(payload) == "summary")
+            agent = responses.role(payload) in ("summary", "bottlenecks")
+            self.assertEqual(shown in text, agent)
             # The toolchain brings a working python3. The placeholders of macOS do not run.
-            self.assertEqual("do not run here: `cc`" in text, responses.role(payload) == "summary")
-            if responses.role(payload) == "summary":
+            self.assertEqual("do not run here: `cc`" in text, agent)
+            if agent:
                 self.assertIn("Work only inside this directory", text)
                 check_agent_tools(payload)
             else:
                 check_tools(payload)
 
-    def test_a_round_past_its_steps_is_cut_off(self):
-        def respond(payload):
-            step = responses.step(payload)
-            return self.respond(payload) if step < 2 else [responses.shell(step + 1, "echo again")]
-
-        with responses.serve(respond) as server:
-            cfg = Config.profile("solo", rounds=1, model=MODEL, round_steps=12)
-            report = Run(self.root / "run", cfg, demo(), self.provider(server)).execute()
-        self.assertEqual((report["stop"], report["winner"]["artifact"]), ("rounds", "[5,5,3]\n"))
-        self.assertEqual(report["winner"]["summary"], "stopped after 12 steps")
-        # The stand-in answers at once, so a few more requests fit in before the output is read again.
-        self.assertLess(len(server.requests), 3 * 12)
-        self.assertEqual(report, audit(self.root / "run"))
+    def test_an_optimize_round_goes_on_in_the_saved_session(self):
+        check_sessions(
+            self,
+            responses.serve,
+            self.provider,
+            MODEL,
+            seen=lambda payload: json.dumps(payload["input"]),
+            shell=lambda command: [responses.shell(1, command)],
+            finish=lambda **body: [responses.message(body)],
+        )
 
     def test_missing_usage_is_estimated(self):
-        with responses.serve(self.respond, silent=True) as server:
-            cfg = Config.profile("solo", rounds=1, model=MODEL)
+        with responses.serve(self.respond, silent=True) as server, rounds(1):
+            cfg = offline("solo", model=MODEL)
             report = Run(self.root / "run", cfg, demo(), self.provider(server)).execute()
         self.assertEqual((report["trace"][0]["status"], report["trace"][0]["score"]), ("ok", 2.0))
-        # The CLI printed zero counts for the turn. The estimator charged the call reserve instead.
+        # The CLI printed zero counts for both turns. The estimator charged the call reserve instead.
         usage = report["usage"]
         self.assertEqual(
-            (usage["tokens"], usage["estimated"], usage["simulated"]), (cfg.reserve, cfg.reserve, 0)
+            (usage["tokens"], usage["estimated"], usage["simulated"]), (2 * cfg.reserve, 2 * cfg.reserve, 0)
         )
         self.assertEqual(report, audit(self.root / "run"))
 
@@ -893,11 +903,8 @@ class RealCli(unittest.TestCase):
         return "\n".join(chunks)
 
     def respond_demo(self, payload):
-        if responses.role(payload) == "directions":
-            rows = [
-                dict(representation=f"array {n}", construction="build", improvement="search") for n in (1, 2)
-            ]
-            return [responses.message({"directions": rows})]
+        if responses.role(payload) in ("bottlenecks", "directions"):
+            return self.respond(payload)
         if responses.role(payload) == "decisions":
             prompt = self.prompt_text(payload)
             listed = prompt.split("Slots: ", 1)[1].splitlines()[0].split(", ")
@@ -914,13 +921,8 @@ class RealCli(unittest.TestCase):
         step = responses.step(payload)
         if step == 0:
             # Each track writes its own code, or its offers would be repeats.
-            code = "[5,5,4]" if "array 2" in self.prompt_text(payload) else "[5,5,3]"
-            return [
-                responses.patch(
-                    1,
-                    f"*** Begin Patch\n*** Update File: candidate.json\n@@\n-[0,0,0]\n+{code}\n*** End Patch\n",
-                )
-            ]
+            last = 4 if "array 2" in self.prompt_text(payload) else 3
+            return [responses.shell(1, f"echo '[5,5,{last}]' > candidate.json")]
         return [responses.message({"summary": "moved", "change": "to the target"})]
 
     def test_failed_first_direction_does_not_end_the_run(self):
@@ -933,12 +935,11 @@ class RealCli(unittest.TestCase):
                     return 500, "high demand"
             return None
 
-        with responses.serve(self.respond_demo, refuse=refuse) as server:
-            cfg = offline(k=2, depth=1, rounds=1, schedule="off", model=MODEL, ordered=False)
+        with responses.serve(self.respond_demo, refuse=refuse) as server, rounds(1):
+            cfg = offline(k=2, depth=1, model=MODEL, ordered=False)
             report = Run(self.root / "run", cfg, demo(), self.provider(server)).execute()
         self.assertNotEqual(report["stop"], "invalid_direction")
-        self.assertEqual(report["stop"], "rounds")
-        self.assertEqual(report["failed_attempts"], 0)
+        self.assertEqual((len(report["trace"]), report["failed_attempts"]), (2, 0))
         self.assertEqual(report, audit(self.root / "run"))
 
     def test_usage_limit_pauses_after_the_first_refusal(self):
@@ -948,7 +949,7 @@ class RealCli(unittest.TestCase):
             return None
 
         with responses.serve(self.respond_demo, refuse=refuse) as server:
-            cfg = Config.profile("solo", rounds=2, model=MODEL, parallel=1)
+            cfg = offline("solo", model=MODEL, parallel=1)
             report = Run(self.root / "run", cfg, demo(), self.provider(server)).execute()
             worker_requests = [p for p in server.requests if responses.role(p) == "summary"]
         self.assertEqual(report["stop"], "paused")
@@ -1018,6 +1019,8 @@ class RealCli(unittest.TestCase):
         seen = []
 
         def drop(payload):
+            if responses.role(payload) == "bottlenecks":
+                return None
             # The first try edits the candidate. Its next request loses the connection.
             seen.append(self.prompt_text(payload))
             return "drop" if len(seen) == 2 else None
@@ -1025,17 +1028,18 @@ class RealCli(unittest.TestCase):
         def respond(payload):
             if len(seen) < 3:
                 return self.respond_demo(payload)
-            if responses.step(payload) == 0:
-                return [responses.shell(1, "cat candidate.json")]
-            self.assertIn("[5,5,3]", responses.outputs(payload)[0])
+            # The second try goes on in the session of the first, which holds one result.
+            if len(seen) == 3:
+                return [responses.shell(2, "cat candidate.json")]
+            self.assertIn("[5,5,3]", responses.outputs(payload)[-1])
             return [responses.message({"summary": "kept", "change": "nothing more"})]
 
-        with responses.serve(respond, refuse=drop) as server:
-            cfg = Config.profile("solo", rounds=1, model=MODEL)
+        with responses.serve(respond, refuse=drop) as server, rounds(1):
+            cfg = offline("solo", model=MODEL)
             report = Run(self.root / "run", cfg, demo(), self.provider(server)).execute()
-        self.assertEqual((report["stop"], report["calls"]["worker"]), ("rounds", 2))
-        # The second try is shown the file as the first one left it.
-        self.assertEqual(["```\n[0,0,0]\n" in text for text in seen], [True, True, False, False])
+        self.assertEqual((len(report["trace"]), report["calls"]["worker"]), (1, 2))
+        # The second try remembers the first prompt and is shown the file as the first try left it.
+        self.assertEqual(["```\n[0,0,0]\n" in text for text in seen], [True, True, True, True])
         self.assertEqual(["```\n[5,5,3]\n" in text for text in seen], [False, False, True, True])
         self.assertEqual((report["winner"]["artifact"], report["winner"]["summary"]), ("[5,5,3]\n", "kept"))
         # The dropped call had generated a tool call, so it is charged by estimate.
@@ -1045,22 +1049,22 @@ class RealCli(unittest.TestCase):
     def test_outage_pauses_and_resume_finishes(self):
         mode = {"fail": False}
 
+        def respond(payload):
+            if responses.role(payload) != "summary" or responses.step(payload):
+                return self.respond_demo(payload)
+            # The second round of a track improves its first version. That is an idea for the other track.
+            prompt = self.prompt_text(payload)
+            last = 4 if "array 2" in prompt else 3
+            middle = 4 if "```\n[0,0,0]\n" in prompt else 5
+            return [responses.shell(1, f"echo '[5,{middle},{last}]' > candidate.json")]
+
         def refuse(payload):
             if mode["fail"] and responses.role(payload) in ("summary", "decisions"):
                 return 500, "high demand"
             return None
 
-        with responses.serve(self.respond_demo, refuse=refuse) as server:
-            cfg = offline(
-                k=2,
-                depth=1,
-                rounds=3,
-                schedule="rounds",
-                levels={1: [1]},
-                model=MODEL,
-                ordered=False,
-                outage=1,
-            )
+        with responses.serve(respond, refuse=refuse) as server, rounds(4):
+            cfg = offline(k=2, depth=1, stall_rounds=99, model=MODEL, ordered=False, outage=1)
             path = self.root / "run"
             first = Run(
                 path, cfg, demo(), self.provider(server), pause_when=lambda s: len(s.trace) >= 2
@@ -1072,6 +1076,6 @@ class RealCli(unittest.TestCase):
             self.assertEqual([row["id"] for row in paused["trace"]], [row["id"] for row in first["trace"]])
             mode["fail"] = False
             after = Run.resume(path, provider=self.provider(server)).execute()
-        self.assertEqual(after["stop"], "rounds")
+        self.assertEqual((len(after["trace"]), after["held"]), (8, []))
         self.assertTrue(after["decisions"])
         self.assertEqual(audit(path), after)

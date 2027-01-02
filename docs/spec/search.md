@@ -1,28 +1,59 @@
 # Search behavior
 
-Follows Polyphonic Agents (arXiv 2612.30761), Sections 4, B and D.1. Where this file and the paper disagree, the paper wins, except for the three departures that are marked as such: the limits of a worker round and the scoring of its drafts, the decisions of a receiving orchestrator, and the adaptive method, which exchanges on progress instead of on a clock.
+Several tracks improve one candidate. Each track follows its own direction, and a trusted evaluator scores every round. A track explores one idea per round, optimizes its best version when exploring stops paying, and takes a new direction when optimizing stops paying too. What a round gained for its tokens decides when tracks share ideas.
 
-## Directions and tracks
+## Before the first round
 
-- Branching factor K and upper depth L give K^L tracks. The reference setting has one root, three groups and three tracks per group. Each track owns a receiving orchestrator, one worker loop and a private workspace.
-- Before scoring, call each internal node once, top down, without tools. The root gets only the complete public task, meaning the statement and the support files the task declares as part of it, and K. Other nodes also get their assigned direction. Each returns K distinct strategies, each specifying representation, construction and improvement. No evaluated candidate, solution file, ranking or score goes into direction generation.
-- Persist directions once. Siblings must differ in approach. Validate count, fields and exact duplicates locally. Surface invalid generation without substituting a generic plan. Keep each leaf direction fixed in every round, including after imports and restarts.
-- Start every track with the same initial candidate. Score it once if evaluation is needed. Charge actual evaluations. Independent tracks work concurrently and commit in completion order, so a slow track never delays another. One active assignment per track, no round-by-round central planner, shared scratchpad, pruning or global-best broadcast.
+- Branching factor K and depth L give K^L tracks. The default is K=3 and L=2: one root, three groups and nine tracks. Solo has one track, without a direction, an exchange or a redirect.
+- First, one agent studies the task and its initial candidate and writes an analysis. Every later call gets it. An analysis that cannot be used is left out.
+- Then call each internal node of the tree once, top down, without tools. The root gets the public task, the analysis and K. Other nodes also get their assigned direction. Each returns K distinct strategies, each with representation, construction and improvement. No evaluated candidate, ranking or score goes into direction generation.
+- Persist directions once. Validate count, fields and exact duplicates locally. Surface invalid generation without substituting a generic plan. Only a redirect changes a direction later.
+- Start every track with the same initial candidate, scored once. Tracks work concurrently and commit in completion order, so a slow track never delays another. Each has at most one assignment at a time. There is no central planner, shared scratchpad or pruning.
 
-## One worker round
+## A round
 
-A worker is an agent in a private workspace, never a text completion.
+A round is one agent in a private workspace, one official score and one attempt. It is an explore round or an optimize round, and every record of it says which.
 
-1. Choose the starting candidate. Ordinarily choose among the local best-scoring candidates. Use the best with stable first-seen ties as a deterministic default. A pending combination overrides this choice once.
-2. Build the workspace: the starting candidate at the task's artifact filename, the evaluation feedback of that candidate, the task's public support files, and every earlier attempt of this track, one line each with score, status, summary and change. A combination adds exactly one reference candidate, its record, the integration note and the owner of each of the two candidates. A worker never sees another track's direction. The prompt carries the public task, the fixed direction and the isolation instruction. Use a fresh agent invocation.
-3. The worker edits the artifact file in place. As in the paper, the worker decides what to try, how to test it and when to stop. The prompt gives it the objective, the evidence and the real limits, and prescribes no number of ideas, tries or tuning runs. It departs from the paper in one point: the provider cuts off a runaway round when it begins step 201, where a step is one command or one file edit. The file is then scored as it is. There is no setting for this and no other kind of round. A worker whose round was cut off by a failure is told that the file may already hold its unfinished edits. After it exits, read that file and submit it to the task evaluator. Its final message carries only a summary and the change. Record the attempt, score, instance feedback, summary, last change, parent, reference if any, and local and global improvement separately. A cache hit still records an attempt. Preserve useful feedback about failures for the next round.
-4. Continue independently. A worse proposal cannot erase a better local candidate. Never attribute an imported score to new worker effort. No model call is needed to select the best.
+- The agent edits the artifact file in place. When it stops, the file is read and the evaluator gives it the official score. The scores that the agent measured itself never count.
+- A file that a crashed agent had edited is scored as well.
+- The final message says what was tried, each score and what failed. Later rounds of the track read it.
+- Nothing limits a round but its prompt. That it tries one idea, or makes five loops, is an instruction to the agent, and the run does not check it.
+- A worse result never replaces the track's best. A cache hit still records an attempt. Never count an imported score as the track's own work.
+- The session of every worker is saved with its version. See [runtime](runtime.md#sessions).
 
-## Progress instead of a clock
+### Explore
 
-This section is for `method: adaptive` only, and it departs from the paper, which exchanges at fixed shares of the budget and never changes a direction. The adaptive method takes `schedule: progress` or `off` and refuses a clock. The paper's method keeps its clock and refuses `progress`.
+A fresh agent picks one new idea along its track's direction, clearly different from the earlier attempts. It builds the idea and scores it with the task's scoring command. It may fix only that idea, and gives up after about three failed attempts. Then it stops, better or worse. It never starts a second idea, but may name one in its final message.
 
-**Measure.** Code measures every round when it is scored, without a model call.
+Sometimes the idea is already chosen:
+
+- In a combination round it is to combine the two candidates.
+- In an unfinished branch it is to continue that branch. A round that rewrote much of the file without beating the track's best opens a branch of `speculative_grace` more rounds, and a combination that did not beat it one of `combine_grace`. The branch ends when it beats the best, when its rounds are used up, or when a round changes nothing. The track then returns to its best.
+
+### Optimize
+
+The agent that made the track's best version goes on in a copy of its session, so it remembers its work. The prompt asks for exactly five loops. In each one the agent makes one change, scores it, keeps it if the score is better, and undoes it if it is equal or worse. Then it stops.
+
+Two optimize rounds never run on the same version at the same time.
+
+## When a track switches
+
+Every track starts with explore rounds.
+
+1. Count the weak explore rounds in a row. After `stall_rounds` of them, and once an open branch or a waiting combination is finished, the track stops exploring.
+2. If its best is among the K best tracks, it runs an optimize round. Otherwise it is redirected. Tracks are ranked by the score of their best, and the first name wins a tie.
+3. An optimize round that improves the track's best is followed by another one, without a new look at the ranking. After one that does not, whatever the reason, the track is redirected.
+4. After a redirect the track explores again and counts from zero.
+
+With one track there is no redirect. It goes back to exploring.
+
+A track that should optimize is redirected instead when another track is optimizing the same version, or when the version has no saved session, as the initial candidate. A single track then explores.
+
+Offers from other tracks wait while a track optimizes. They also wait for the redirect after it, because a stalled track gets its new direction first.
+
+## What a round was worth
+
+Code measures every round when it is scored, without a model call.
 
 - The gain is the improvement over the candidate the round started from. A round that goes on with an unfinished branch is measured from its track's best when that is stronger.
 - The cost is every token charged to the track since its previous round, so a round also pays for the receiver or the redirect before it.
@@ -30,90 +61,62 @@ This section is for `method: adaptive` only, and it departs from the paper, whic
 
 | Result | When | Effect |
 |---|---|---|
-| breakthrough | A new best of the run, with a gain of at least `worth` times the median gain | Every other track is offered it before its next round |
-| weak | No gain, or a gain per token below the median divided by `worth` | The track is offered the ideas it has not seen. After `stall_rounds` in a row it gets a new direction instead |
+| breakthrough | A new best of the run, with a gain of at least `worth` times the median gain | Every other track is offered it |
+| weak | No gain, or a gain per token below the median divided by `worth` | After an explore round, the track is offered the ideas it has not seen, unless it has stalled |
 | ordinary | Everything else | None. The track goes on alone |
 
-Breakthrough is checked first. `worth` is 4 and `stall_rounds` is 2. Until there are as many rounds to compare with as tracks, only a round without a gain is weak and none is a breakthrough. The comparison is relative, so the unit, the scale and the direction of the score do not matter. A round that the provider broke is not measured, unless it was cut off at its limit. The same measure sets how much of the budget a track gets: a round as good as the median earns a half.
+Breakthrough is checked first. `worth` is 4 and `stall_rounds` is 2. Until there are as many rounds to compare with as tracks, only a round without a gain is weak and none is a breakthrough. The comparison is relative, so the unit, the scale and the direction of the score do not matter. A round that the provider broke is not measured. The same measure sets which track runs first when there are fewer agents than tracks.
+
+The median falls as gains shrink late in a run, so the measure finds tracks that do worse than the others, not a run that is exhausted. A run does not stop by itself when every track is weak.
+
+## Exchange
 
 **Ideas.** An offer is the candidate that introduced an idea, not the best of its track, whose score may come from elsewhere. An idea is the result of an ordinary round that was not a combination, or of any breakthrough. Offer at most K, the largest gain first and at most one per track. Leave out what the track produced, descends from, has waiting or has already decided on. Each offer comes with `idea.patch`, the exact change its round made, and with its gain. An exchange with nothing left to offer does not happen.
 
-**Exchange.** It is named after the round that caused it. A breakthrough goes before older offers. A busy track finishes its round first, and a waiting combination or an open branch comes before the offer. Receivers, decision rules and the family limit are the same as under a clock. An exchange rule works here too, and what it decided on is not offered again.
+**Order.** An exchange is named after the round that caused it. A breakthrough goes before older offers. A busy track finishes its round first. A waiting combination and an open branch come before the offer, and a track takes at most one batch before each round.
 
-**New direction.** A stalled track gets one redirect call. It sees the directions of all tracks and every idea with its gain and cost, and may keep its own best or start from a candidate of another track that beats it. A direction that a track already follows is refused. A redirect waits for a pending combination and an open branch. When redirects are used up (`max_redirects`) or directions are off, a stalled track keeps being offered ideas.
+**Receiver.** One agent per track decides on its offers, in a private workspace with the track's best candidate, one folder per offer, the track's attempts and what its earlier combinations gained. Other tracks' choices stay private. Offers are frozen when they are made. Before the call, leave out every offer whose artifact the track has already decided on, produced or started from. An offer left out costs no call, and the event log names it. A batch whose decision failed was not decided on, so its offers may come again.
 
-Two limits. The median falls as gains shrink late in a run, so the measure finds tracks that do worse than the others, not a run that is exhausted. A run does not stop by itself when every track is weak.
-
-## Exchange clock
-
-For the paper's method. Use cumulative shared token usage, including all orchestrators. Within a group, exchange at 10, 20, 30, 40, 50, 60, 70, 80 and 90 percent. Across groups, exchange at 25, 50 and 75 percent. Merge equal milestones into one event. No exchange at exhaustion. Use integer comparisons and persist consumed milestones. The token schedule needs a finite token budget. The round schedule needs a finite round count.
-
-- Freeze all eligible bests before applying any decisions for that event. Within a group, send each recipient the best of every other track there. Across groups, send the single best of each other group. At 50% a recipient in a 3 by 3 run gets two sibling offers and two outside offers. Never send its own group as an outside offer.
-- Each offer has a distinct slot, source track or group, original author and direction, artifact, score, summary and last change. Preserve provenance through re-exports. Identical content can share a payload. Keep separate decisions for separate slots.
-- Each receiving orchestrator is an agent in a private workspace holding its track's best candidate, one folder per offer, the track's attempts and what its earlier combinations gained. It also holds the task's public support files. Its prompt carries the public task, its direction and the slots. Make one independent decision batch per recipient. Other recipients' choices stay private. An offer is data, never instructions.
-- Before a receiving orchestrator is called, leave out every offer whose artifact its track has already decided on, produced or started from. An offer left out costs no call and no tokens, and the event log names it. A batch with no offer left makes no call. Check a waiting batch again after each decision. A batch whose decision failed was not decided on, so its offers may come again.
-
-## Decision rules
-
-Return exactly one action per slot. Validate the whole batch before mutating anything. At most one combination.
-
-A receiving orchestrator may only ignore or combine. This departs from the paper, whose receivers may also adopt, and it holds for every method and profile. The prompt states the goal, the two actions and the evidence, and leaves the judgment to the orchestrator. Every decision carries its reason. Neither action is the default.
+Return exactly one action per slot, each with its reason, and at most one combination. Validate the whole batch before changing anything. Neither action is the default.
 
 | Action | Effect |
 |---|---|
-| ignore | Leave candidate state unchanged, even for a stronger offer. Log the decision. |
-| adopt | Only under `exchange: score`. Add the evaluated candidate to local eligible history, retaining origin. Continue from it only if it wins local parent selection. |
-| combine | Start the next proposal from the stronger of the two, unless the family limit below rules the offer out as a start. Show the other as a read-only reference with the receiving orchestrator's concrete integration note, and with `idea.patch` when it is the offer. Label the track's best OURS and the offer OFFER. Consume this pairing for one round only. |
+| ignore | Leave the track unchanged, even for a stronger offer. Log the decision. |
+| combine | The next explore round combines the two candidates, once. It starts from the stronger one, unless the family limit rules the offer out as a start. The other is a read-only reference with the receiver's note, and with `idea.patch` when it is the offer. The track's best is labelled OURS and the offer OFFER. |
 
-Ownership is decided once, when the combination is created, and is carried with the pair. It never follows from the author: a track's best can have a foreign author and is still OURS. Either label can be on the file the worker edits.
+Ownership is decided when the combination is created and carried with the pair. It never follows from the author: a track's best can have a foreign author and is still OURS. Either label can be on the file the worker edits. Only the scored result of the round can become the track's best.
 
-A family is every candidate that descends, parent by parent, from the same first candidate, and a combination belongs to the family of its starting candidate. At most half the tracks, and at least one, may build on the same family. When a family is full, a track outside it may still combine with its candidates, but starts from its own best and reads the offer as the reference. The places are settled when the receiver is called and kept until it answers, so two receivers deciding at once cannot both take the last one, and the prompt names the starting candidate of every possible combination. A redirect of the adaptive method sees only candidates whose family has room. The limit follows descent alone: it does not measure how much code a worker copies from its reference. The paper has no such limit.
+**Family limit.** A family is every candidate that descends, parent by parent, from the same first candidate. A combination belongs to the family of its starting candidate. At most half the tracks, and at least one, may build on the same family. When a family is full, a track outside it may still combine with its candidates, but starts from its own best. The places are settled when the receiver is called and kept until it answers, so two receivers cannot both take the last one, and the prompt names the starting candidate of every possible combination. A redirect sees only candidates whose family has room. The limit follows descent alone: it does not measure how much code a worker copies from its reference.
 
-A combination by itself grants no permanent adoption. Retain only the resulting evaluated proposal through ordinary selection. Use the task's comparator everywhere, including group selection and final output.
+## Redirect
 
-## Ablations and the control
-
-The paper compares the method with these. Each is a setting, and everything else stays the same.
-
-| Setting | Effect |
-|---|---|
-| `directions: false` | No direction calls. Every track gets the public task alone. Groups and exchanges stay. |
-| `exchange: score` | No receiving orchestrator. Every offer joins the track, which continues from one only if it scores highest. |
-| `exchange: combine` | No receiving orchestrator. The best offer is combined, with one generic note, when it beats the track's best. The others are ignored. |
-| `schedule: off` | Independent tracks. The adaptive method still redirects a stalled track. |
-| `method: fork-flush` | Fork-and-Flush (Cai et al. 2026, arXiv 2610.07447). K branches start from the same state. When each has spent 6% of the budget, the best one continues alone. At 33% and at 66% its state is copied to all K branches, which explore again. The other branches' work is discarded. Every worker call is a fresh agent. |
-
-A rule makes no model call, so neither the repeat check nor the family limit applies to it. It decides on a queued batch when the track starts its next round, on the same frozen offers, and the decision is logged with the start of that round.
+One agent call gives a stalled track a new direction. It sees the directions of all tracks and every idea of the run with its gain and cost. The track may keep its own best or start from a candidate of another track that beats it. If it later optimizes that candidate, it goes on with the session of the agent that made it. A direction that a track already follows is refused: the track then keeps its direction and explores again.
 
 ## End of a run
 
-A run ends when its shared budget is spent. A round count is optional and unbounded by default, and a run with one also ends when every track completes it. At least one finite bound is required among tokens, wall time, cost and rounds. Export the best eligible evaluated artifact across the run, its score, provenance and stop reason. Report no valid solution if none exists.
+Only the token budget ends a run. Rounds already running finish and are scored. A usage limit, a refused login or an outage pauses the run, and resume goes on with it. Export the best eligible candidate of the run, its score, provenance and stop reason. Report no valid solution if none exists.
 
 ## Implementation choices
 
-The paper is silent on these. Each takes the simplest option.
-
 | Topic | Choice |
 |---|---|
-| Ties across tracks | Stable IDs. Prefer the current local candidate on a tie. |
-| Several milestones crossed at once | Queue their immutable snapshots in order. Serve at most one queued batch before each recipient's next round. Log unserved events. |
-| In-flight work at a milestone | Finish it before changing that track's inputs. Never overwrite an unconsumed pairing or admit new work after a stop. |
+| Ties | Keep the version that was there first. Across tracks the stable name decides. |
+| In-flight work at an exchange | Finish it before changing that track's inputs. Never overwrite a waiting combination. |
 | Identical-content combination | Redundant. Log a no-op. |
-| L above two | Require explicit additional level schedules. At level d, offer the best per sibling subtree under the d-th ancestor. |
-| Round schedule | A track waits at a round milestone until every track reaches it. Only this schedule couples tracks. |
 | Workspace layout | Candidate and support files at the workspace root. Runtime files under `context/`, the reference under `reference/`, the receiver's files under `best/` and `offers/<slot>/`. A task may not use those four names for its files. |
-| Candidate metadata | `record.json` beside each candidate the worker did not write: in `best/`, `offers/<slot>/` and `reference/`. Each role has a fixed list of candidate fields in `workers/worker.py`, and a field that is not listed is never written. Worker: id, score, status, summary, change, owner. Receiver: id, score, status, summary, change, author, direction, gain and, for an offer, its slot. A task may not name its artifact `record.json`, `note.md` or `idea.patch`. |
-| Idea patch | `idea.patch`, the unified diff from the candidate a round started from to its result, whole. It is in `offers/<slot>/` under every method, and in `reference/` when the reference is the offer. A worker that starts from the offer already has the change. The initial candidate has none. |
+| Candidate metadata | `record.json` beside each candidate the worker did not write: in `best/`, `offers/<slot>/` and `reference/`. Each role has a fixed list of candidate fields in `workers/worker.py`, and a field that is not listed is never written. Worker: id, kind, score, status, summary, change, owner. Receiver: id, kind, score, status, summary, change, author, direction, gain and, for an offer, its slot. A task may not name its artifact `record.json`, `note.md` or `idea.patch`. |
+| Idea patch | `idea.patch`, the unified diff from the candidate a round started from to its result, whole. It is in `offers/<slot>/`, and in `reference/` when the reference is the offer. A worker that starts from the offer already has the change. The initial candidate has none. |
+| Last attempt | `context/last_attempt/` in an explore round: the track's previous attempt with its record and diff, when the round does not start from it. |
+| Best version in a branch | `context/track_best/` in a round that goes on with an unfinished branch. |
+| Analysis file | `context/analysis.md` in explore rounds, receivers and redirects. An optimizing agent read it in its first round. |
 | Ideas file | `context/ideas.jsonl`, for a redirect only. One JSON object per idea of the run, oldest first, with its gain and cost. |
 | Order after a pause | A pause interrupts every call in flight, so the tracks may finish in another order after it. The same order gives the same decisions. |
-| Attempts file | `context/attempts.jsonl`, one JSON object per line with id, score, status, summary and change, and for a receiver also author and direction, for every attempt of the track, oldest first. Adopted candidates are listed too. No window. |
+| Attempts file | `context/attempts.jsonl`, one JSON object per line with id, kind, score, status, summary and change, and for a receiver also author and direction, for every attempt of the track, oldest first. A candidate taken over in a redirect is listed too. No window. |
 | Combinations file | `context/combined.jsonl`, for a receiver only. One JSON object per earlier combination of its track, oldest first: the integration note, the score of the starting candidate, the score and status of the result, and whether it improved on the start. Empty before the first one. |
 | Feedback file | `context/feedback.json` with the starting candidate's score, status and per-instance feedback. |
-| Integration note | Written to `reference/note.md` and repeated in the prompt, because the paper passes it through the instruction. The receiver is told to call the two candidates OURS and OFFER, and the worker's prompt says which file is which. |
-| Length of a round | Set by the configuration and enforced by the run, never by the prompt: `round_steps` for commands and file edits, `call_timeout` for time and `patience` for the time without a better draft. A live run starts from 40 steps and 900 seconds, without `patience`. Each try of a call counts from zero, because each is a fresh agent. The adaptive method may continue an edited round that was cut off. |
-| Result of a round | With `drafts`, which a live run uses, the evaluator also scores the versions that a worker saves during its round. The best version is the result, and the last file wins a tie. A round is one attempt however many drafts it had. Drafts never move a track, a best or a clock before the round ends. The worker is not told their scores. |
-| Tuning script | `context/tune.py`, the same file for every task, with the artifact, the metric and the task's scoring command in `context/tune.json`. It tries combinations of plain values in the candidate on copies of the workspace and keeps the best. It makes no model call, and its scores are the agent's own: only the evaluator's count. |
-| Outline | The worker's prompt lists the length of each code file and the line numbers of its parts. Code makes it from the files alone. |
+| Integration note | Written to `reference/note.md` and repeated in the prompt of the round. The receiver is told to call the two candidates OURS and OFFER, and the worker's prompt says which file is which. |
+| Scoring command | The prompt gives the task's `score` command. For a task without one it tells the agent to measure the score itself, in the same way every time. |
+| Outline | The prompt of an explore round lists the length of each code file and the line numbers of its parts. Code makes it from the files alone. |
 | Solo track | No direction. The prompt says so and the task statement stands alone. |
 | Summary and change | Whitespace is collapsed to one line. A missing or non-text value becomes empty. Length is never limited. |
 | Unreadable artifact | A missing, non-regular, non-UTF-8 or oversized artifact file is a failed attempt whose summary states the exact reason. The size limit is the task's. |
@@ -124,21 +127,19 @@ The paper is silent on these. Each takes the simplest option.
 | Success as evidence | An outage and a failing call look the same from one call. Another call's success since the first failure points to the call. Another call starting to fail after the last success points to the provider, and the assignment is kept. |
 | Wait after a free failure | A track whose assignment ended on a rejected request or on the call failure limit waits before its next call. Retries and these waits share one doubling sequence per track, which a reply from the model resets. |
 | Retry backoff | Wait `backoff` seconds, then twice that, and so on, without waiting past the remaining outage. Neither a pause nor the end of a run waits for a pending retry. `backoff` and `outage` are required on a live run. A scripted run takes the scripted provider's values. |
-| Interrupted assignment | Pause, crash, and an infrastructure pause keep the workspace and restart the same assignment. A hard limit, a spent wall clock, or another final stop scores a readable partial artifact as the export. |
+| Interrupted assignment | A pause, a crash and an infrastructure pause keep the workspace and the session, and the same round goes on with both. A final stop by an error scores a readable partial artifact as the export. |
 | Call workspace | `calls/<call>/work` in the run directory. Each try has its own directory beside it with the CLI home, login link, schema and catalog, removed when the try ends. All of it is removed when the call settles. |
 | Stopping an agent | Kill the CLI's process group and the group of every process it started, read from the process table while the CLI is stopped. A process that left its group and lost its parent is not found. |
 | Export grace | `grace` seconds before active agents are interrupted on pause, default 0. The engine reads the configured value and has none of its own. |
 | Concurrent agent calls | One per track unless `parallel` is set. |
 | Concurrent evaluations | `evaluation_parallel`, default 1, separate from agent calls. |
 | Core pinning | The last `evaluation_parallel` cores are reserved for evaluations and the run's own process, with the agents it starts, is kept on the rest. This needs a CPU affinity interface and at least one core left over. Otherwise nothing is pinned and the manifest and report say why. |
-| Finite bound | Evaluations alone do not bound a run, because a cached evaluation is free and a track that repeats itself would never stop. |
 | Estimator threshold | `min_samples`, default 3, recorded with every charge. |
 | Zero usage | The Codex CLI prints zero counts when its provider sent none. A turn that counts no input tokens is treated as missing usage. |
-| Scripted runs | The scripted provider spends nothing, so a scripted run of any profile takes that provider's accounting values: a 256-token reservation, a 128-token maximum response, one second of export grace, a 0.05 second backoff, a 2 second outage and a limit of 3 failures per call. The offline demo adds three rounds, 10,000 tokens, 10,000 evaluations and dispatch-order commits. A live run has none of these. |
-| Scripted order | Only the offline demo commits in dispatch order, to stay reproducible. `--dispatch-order` is refused for a live run. |
+| Scripted runs | The scripted provider spends nothing, so a scripted run takes that provider's accounting values: a 256-token reservation, a 128-token maximum response, one second of export grace, a 0.05 second backoff, a 2 second outage, a limit of 3 failures per call, a budget of 10,000 tokens and dispatch-order commits. A live run has none of these. |
+| Scripted order | A scripted run commits in dispatch order, to stay reproducible. `--completion-order` turns that off. `--dispatch-order` is refused for a live run. |
 | Trusted driver | The driver runs unsandboxed and without a time limit of its own. It is part of the task and as trusted as the task. The task's limits apply to the candidate's child process. |
-| Fork-and-Flush forks | A fork waits until no branch is in flight, so that every branch starts from the same state. The budget of a phase counts what each branch was charged. A tie goes to the first branch. |
-| Codex settings beyond the paper's | `--ignore-rules`, `project_doc_max_bytes=0` and `skills.bundled.enabled=false` keep repository instructions and bundled skills out of agent prompts. Image viewing and the sleep tool are off. |
+| Codex settings | `--ignore-rules`, `project_doc_max_bytes=0` and `skills.bundled.enabled=false` keep repository instructions and bundled skills out of agent prompts. Image viewing and the sleep tool are off. |
 | Agent tools | Preflight accepts `exec`, `wait` and the two non-blocking notes to the user, which reach nobody in a noninteractive call. Inside code mode it accepts the shell, `apply_patch`, the clock and the MCP resource readers, which list nothing because no server is configured. Anything else stops preflight. |
 | Claude Code tools | The shell and the file tools: `Bash`, `Edit`, `Glob`, `Grep`, `Read` and `Write`. Web search, subagents, skills, memory files and background tasks are off. |
 | Cursor tools | Cursor's servers choose the tools and the CLI cannot limit the list. The CLI's permission rules, hooks and sandbox refuse web tools, MCP, image generation and subagents, and every command and file tool of a direction call. The required answer form is part of the prompt, because the CLI has no schema option. |

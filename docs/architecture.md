@@ -5,16 +5,14 @@
 | Module | Responsibility |
 |---|---|
 | `cli` | Argument parsing, task loading and provider selection |
-| `config` | Validated configuration, profiles and exchange milestones |
-| `orchestration.search` | Pure search policy: direction tree, exchange schedule, decisions, the two exchange rules and parent selection |
-| `orchestration.adaptive` | The adaptive method: the measure of a round, exchanges on progress, priorities, grace branches and redirects |
-| `orchestration.fork_flush` | The schedule of Fork-and-Flush, the paper's multi-agent control |
-| `orchestration.planning` | Call and cost estimates for `preview` |
+| `config` | Validated configuration |
+| `orchestration.search` | Candidates, tracks, the direction tree, decisions and parent selection |
+| `orchestration.policy` | What a round was worth, and what follows: exploring, optimizing, redirects, exchanges, priorities and grace branches |
+| `orchestration.planning` | What `preview` shows |
 | `workers.protocol` | Structural validation of directions and decisions, and output schemas |
-| `workers.worker` | Builds each request: prompt and workspace files for directions, workers and receivers. |
+| `workers.worker` | Builds each request: the prompt and workspace files of every role and of both kinds of round |
 | `workers.outline` | Lists the parts of code files and their line numbers for the worker's prompt |
-| `workers.tune` | The tuning script that every worker finds in its workspace. It runs there alone |
-| `providers.base` | The `Request` and `Reply` contract, writing a workspace and collecting the artifact |
+| `providers.base` | The `Request` and `Reply` contract, writing a workspace, collecting the artifact, and saving and reopening a session |
 | `providers.scripted` | Deterministic offline provider that edits the artifact file in a workspace |
 | `providers.cli` | What the agent CLI adapters share: one try per call, as one process tree |
 | `providers.codex` | Codex CLI adapter: tool-free direction calls, agent calls under a permission profile, preflight |
@@ -32,7 +30,7 @@
 | `runtime.accounting` | Shared budget and usage estimates |
 | `runtime.access` | Observational audit of recorded commands |
 | `process` | Stopping a process with everything it started |
-| `prompts/` | Prompt templates, one per role type, and the isolation instruction |
+| `prompts/` | Prompt templates, one per role and one for each kind of round, and the isolation instruction |
 
 PrismTrace is a separate package in `prismtrace/`. PrismCore imports it, never the reverse.
 
@@ -45,16 +43,17 @@ PrismTrace is a separate package in `prismtrace/`. PrismCore imports it, never t
 | `prismtrace.stages` | Builds the stage files from a run directory alone |
 | `prismtrace.cli` | `prismtrace report` |
 
-Search policy does not depend on providers, evaluation or storage. Providers receive one private request and never hold a run or evaluator handle. Framework code holds no task-specific limit: limits come from the task, the run configuration or the paper.
+Search policy does not depend on providers, evaluation or storage. Providers receive one private request and never hold a run or evaluator handle. Framework code holds no task-specific limit: limits come from the task or the run configuration.
 
 ## Run lifecycle
 
 1. `Run` writes a manifest with the configuration, task and identity digests.
-2. Tool-free direction calls assign one fixed direction to each track. The initial artifact is scored once.
-3. The engine admits work against the shared budget. For each worker round `State` builds a request: a prompt and the files of a private workspace. The provider writes the files into a fresh directory, the agent edits the artifact file in place, and the provider reads that file back. The evaluator scores it on its own pool.
-4. When a milestone is crossed, the current bests are frozen and offered to other tracks. The adaptive method has no milestones: a weak round or a breakthrough causes the exchange, and the offers are the candidates that introduced an idea. Each receiver is an agent whose workspace holds its track's best and one folder per offer. Receivers decide before their next round. With an exchange rule there is no receiver: `State` applies the rule when the track starts its next round.
+2. One agent analyses the task. Tool-free direction calls then assign one direction to each track. The initial artifact is scored once.
+3. The engine admits work against the token budget. The policy says what each idle track does next: explore, optimize, look at offers or get a new direction.
+4. For a round, `State` builds a request: a prompt and the files of a private workspace, and for an optimize round also the saved session of the agent that made the version. The provider writes the files into a fresh directory, the agent edits the artifact file in place, and the provider reads that file and the session back. The evaluator scores the file on its own pool, and the session is stored with the candidate.
+   A weak round or a breakthrough causes an exchange. The offers are the candidates that introduced an idea. Each receiver is an agent whose workspace holds its track's best and one folder per offer, and it decides before the track's next explore round.
 5. Results are committed as they complete, so one slow track does not delay the others.
-6. A call that fails for infrastructure reasons is held and retried. The run stops on an exhausted budget, completed rounds when a round count is set, a pause or an error, but only pauses while a call is held. Unless paused, the winner is scored on held-out instances when the task provides them, otherwise on the training instances.
+6. A call that fails for infrastructure reasons is held and retried. The run ends when the token budget is spent or on an error, and only pauses while a call is held. Unless paused, the winner is scored on held-out instances when the task provides them, otherwise on the training instances.
 
 Every step passes through `State` and is logged with its effect. A call's start event records its prompt digest and its file manifest as blob digests. Replay repeats the same transitions from the log, rebuilds every request and compares the effects, so an audit makes no provider or evaluator calls.
 
@@ -68,7 +67,8 @@ Replay, resume, fork and audit read `events`, `journal` and `blobs/` only. The t
 |---|---|
 | `events` | Ordered, hash-linked state transitions |
 | `journal` | Independent evaluator ledger |
-| `blobs/` | Prompts, workspace files, replies with their tool events, artifacts and results by digest |
+| `blobs/` | Prompts, workspace files, replies with their tool events, sessions, artifacts and results by digest |
+| `calls/` | The workspace and the session of each unfinished call |
 | `trace` | Hash-linked record of code versions and scoring times |
 | `trace_blobs/` | The contents that `trace` refers to, by digest |
 | `prismtrace/` | One JSON file per search stage |
