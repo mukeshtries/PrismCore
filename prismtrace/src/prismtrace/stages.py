@@ -189,6 +189,7 @@ class Log:
         self.uses = Counter()  # Per track and parent: the assignments so far.
         self.seen = {}  # Per artifact: the first candidate that had it.
         self.offers, self.exchanges, self.unserved = {}, [], []
+        self.dropped = 0  # Offers the run left out because the track had seen them.
         self.offered = {track: set() for track in self.paths}  # The artifacts each track was offered.
         self.snapshots, self.evaluations, self.charges, self.finals = [], [], [], []
         self.eval_details = {}
@@ -321,6 +322,9 @@ class Log:
         if call["role"] == "receiver":
             body = response["body"] if effect["status"] in APPLIED else None
             self.receive(call, call["milestone"], effect["status"], body["decisions"] if body else [])
+            for time, slot in effect.get("repeated", ()):
+                del self.offers[call["actor"], time][slot]
+                self.dropped += 1
         if effect.get("evaluation"):
             call["artifact"] = effect["artifact"]
         if effect.get("stop"):
@@ -387,6 +391,7 @@ class Log:
         for event in triggered:
             for track, batch in event["batches"].items():
                 self.offers[track, event["time"]] = batch
+            self.dropped += sum(map(len, event.get("repeated", {}).values()))
             if event.get("forked"):
                 # Fork-and-Flush: every branch goes on from the leader's state.
                 self.holds = dict.fromkeys(self.holds, self.holds[event["forked"]])
@@ -724,7 +729,7 @@ def exchanges(log):
                 combine_retained_material=kept,
             )
         )
-    return dict(records=records, receivers=log.receiver_behaviour, unserved=log.unserved)
+    return dict(records=records, receivers=log.receiver_behaviour, unserved=log.unserved, dropped=log.dropped)
 
 
 def evaluator(log):
@@ -928,6 +933,7 @@ def summarize(run):
         slots=len(ex_rows),
         unserved=len(ex["unserved"]),
         repeated_offers=sum(bool(row["offered_before"]) for row in ex_rows),
+        dropped_offers=ex.get("dropped", 0),
         actions=actions,
         combines=dict(
             total=len(combines),
@@ -1038,6 +1044,7 @@ def format_summary(data):
         inspected = "n/a" if rv["inspected_rate"] is None else f"{rv['inspected_rate'] * 100:.0f}%"
         lines.append(
             f"Exchanges: slots={ex['slots']} unserved={ex['unserved']} repeated={ex['repeated_offers']} "
+            f"dropped={ex['dropped_offers']} "
             f"actions={ex['actions']} | combines={cb['total']} "
             f"(track_gains={cb['improved_track']}, retained>=3={cb['retained_material']}) | "
             f"receivers={rv['calls']} (inspected_code={inspected})"

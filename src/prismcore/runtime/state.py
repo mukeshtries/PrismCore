@@ -10,9 +10,9 @@ from ..evaluation.evaluator import evaluation_key
 from ..evaluation.task import Task
 from ..orchestration.adaptive import AdaptivePolicy
 from ..orchestration.fork_flush import ForkFlush
-from ..orchestration.search import Candidate, Schedule, Track, Tree, better, decide, rule
-from ..providers.base import HELD, Reply, fault_of
-from ..workers.protocol import directions, text, validate_recon, validate_redirect
+from ..orchestration.search import Candidate, Schedule, Track, Tree, better, decide, family, rule
+from ..providers.base import ANSWERED, HELD, Reply, fault_of
+from ..workers.protocol import CHOICES, directions, text, validate_recon, validate_redirect
 from ..workers.worker import Context, Worker
 from . import access
 from .accounting import Budget
@@ -64,6 +64,9 @@ class State:
         self.failures = {}
         self.successes = 0
         self.pending = {}
+        # Per unfinished receiver or redirect call: its track, the families it may move the track to, and
+        # the offers that may not become a starting candidate.
+        self.claims = {}
         self.candidates = {}
         self.best = None
         self.trace = []
@@ -93,7 +96,7 @@ class State:
         self.roles = {r: tally() for r in roles}
         self.actors = {}
         self.instance_evaluations = self.cache_hits = self.offer_slots = 0
-        self.adoptions = 0
+        self.adoptions = self.repeated_offers = 0
         self.eval_ids = set()
         self.unique = set()
         self.segment += 1
@@ -116,14 +119,57 @@ class State:
             return triggered
         for event in self.schedule.cross(self.budget.tokens, self.tracks):
             time = event["time"]
-            snapshot = {}
+            snapshot, repeated = {}, {}
             for name, batch in event["batches"].items():
-                if batch:
-                    self.tracks[name].queue.append((time, batch))
-                snapshot[name] = {slot: c.id for slot, c in batch.items()}
+                track = self.tracks[name]
+                # The exchange rules make no call, so a repeated offer costs them nothing.
+                fresh = track.fresh(batch) if self.cfg.exchange == "orchestrator" else batch
+                if fresh:
+                    track.queue.append((time, fresh))
+                if len(fresh) < len(batch):
+                    repeated[name] = [slot for slot in batch if slot not in fresh]
+                snapshot[name] = {slot: c.id for slot, c in fresh.items()}
+            self.repeated_offers += sum(map(len, repeated.values()))
             self.events.append(time)
-            triggered.append(dict(event, batches=snapshot))
+            triggered.append(dict(event, batches=snapshot, repeated=repeated))
         return triggered
+
+    def judge(self, track, batch):
+        """Remember the offers of a decided batch, and drop them from the batches that still wait."""
+        track.judged |= {offer.artifact for offer in batch.values()}
+        waiting, repeated = [], []
+        for time, queued in track.queue:
+            fresh = track.fresh(queued)
+            repeated += [[time, slot] for slot in queued if slot not in fresh]
+            if fresh:
+                waiting.append((time, fresh))
+        track.queue = waiting
+        self.repeated_offers += len(repeated)
+        return repeated
+
+    def families(self, track):
+        """Every family the track builds on, or may move to when its unfinished call ends."""
+        building = [track.best]
+        if track.pair is not None:
+            building.append(track.pair[0])
+        if self.adaptive is not None and self.adaptive.in_speculative(track.name):
+            building.append(self.adaptive.speculative[track.name].candidate)
+        assignments = [row[:2] for row in (*self.active.values(), *self.held.values())]
+        assignments += [row[1:3] for row in self.pending.values()]
+        building += [parent for request, parent in assignments if parent and request.actor == track.name]
+        found = {family(self.candidates, candidate) for candidate in building}
+        for name, claimed, _ in self.claims.values():
+            if name == track.name:
+                found |= claimed
+        return found - {None}
+
+    def room(self, track, offer):
+        """Whether the track may continue from the offer. At most half the tracks share a family."""
+        line = family(self.candidates, offer)
+        if line is None or line in self.families(track):
+            return True
+        others = sum(line in self.families(t) for t in self.tracks.values() if t is not track)
+        return others < max(1, len(self.tracks) // 2)
 
     def next_node(self):
         return next((node for node in self.tree.nodes if node + (0,) not in self.directions), None)
@@ -180,10 +226,18 @@ class State:
         self.offer_slots += len(batch)
         return time, batch
 
-    def decided(self, track, round, time, status, rows, reason=None):
+    def decided(self, track, round, time, status, rows, reason=None, limited=False):
         self.adoptions += sum(row["action"] == "adopt" for row in rows)
         self.decisions.append(
-            dict(track=track.name, round=round, time=time, status=status, reason=reason, actions=rows)
+            dict(
+                track=track.name,
+                round=round,
+                time=time,
+                status=status,
+                reason=reason,
+                limited=limited,
+                actions=rows,
+            )
         )
 
     def start(self, call, role, actor, began=0):
@@ -203,11 +257,16 @@ class State:
             t = self.tracks[actor]
             if role == "receiver":
                 time, batch = self.take(t)
-                request = context.receiver(
-                    t, batch, self.metric, adaptive=self.adaptive is not None, analysis=self.analysis
-                )
+                stronger = {s: c for s, c in batch.items() if better(self.metric, c.score, t.best.score)}
+                barred = {slot for slot, offer in stronger.items() if not self.room(t, offer)}
+                lines = {family(self.candidates, c) for s, c in stronger.items() if s not in barred}
+                self.claims[call] = actor, lines, barred
+                request = context.receiver(t, batch, self.metric, barred, self.analysis)
             elif role == "redirect":
-                batch = self.adaptive.frontier(self.tracks, exclude=actor)
+                open_to = {n: o for n, o in self.tracks.items() if o is not t and self.room(t, o.best)}
+                batch = self.adaptive.frontier(open_to, exclude=actor)
+                lines = {family(self.candidates, c) for c in batch.values()}
+                self.claims[call] = actor, lines, set()
                 request = context.redirect(t, batch, self.metric, self.analysis)
             else:
                 if self.cfg.exchange != "orchestrator" and self.waits(t):
@@ -343,7 +402,8 @@ class State:
             effect.update(status=fault, reason=result.error or fault, held=True)
             return effect
         self.failures.pop(call, None)
-        if fault in ("", "output"):
+        _, _, barred = self.claims.pop(call, (None, None, ()))
+        if fault in ANSWERED:
             # The model answered, whatever the answer was worth.
             self.successes += 1
         failed = result.error or result.refused
@@ -406,38 +466,44 @@ class State:
             track.busy = False
         elif role == "receiver":
             track = self.tracks[actor]
-            before_best = track.best.id
             try:
                 if failed:
                     raise ValueError(result.error or "the call was refused")
-                effect["status"] = decide(track, batch, result.body, self.metric)
-                if self.adaptive is not None and track.best.id != before_best:
-                    self.adaptive.note_adoption(track, True)
+                effect["status"] = decide(track, batch, result.body, self.metric, CHOICES, barred)
+                effect["repeated"] = self.judge(track, batch)
             except ValueError as problem:
                 effect.update(status="provider_error" if failed else "protocol_error", reason=str(problem))
             track.busy = False
             applied = effect["status"] in ("combine", "applied", "redundant")
             rows = result.body["decisions"] if applied else []
-            self.decided(track, request.round, time, effect["status"], rows, effect.get("reason"))
+            # Whether the limit on a family, and not the score, chose the starting candidate.
+            limited = effect["status"] == "combine" and any(
+                row["action"] == "combine" and row["slot"] in barred for row in rows
+            )
+            effect["limited"] = limited
+            self.decided(track, request.round, time, effect["status"], rows, effect.get("reason"), limited)
         else:
             artifact, reason = self.proposal(request, parent, result)
             body = result.body if isinstance(result.body, dict) else {}
-            timed_out = fault == "timeout"
+            # Either limit may have cut a good idea off halfway, so the adaptive method may continue it.
+            cut_off = fault in ("timeout", "steps")
             if reason is None:
                 eid = f"proposal-{call}"
-                notes = text(body.get("summary")), text(body.get("change"))
-                self.pending[eid] = (artifact, request, parent, ref, notes, timed_out)
+                # A round that was cut off left no summary. The next one should know why.
+                summary = text(body.get("summary")) or (result.error if cut_off else "")
+                notes = summary, text(body.get("change"))
+                self.pending[eid] = (artifact, request, parent, ref, notes, cut_off)
                 effect.update(evaluation=eid, artifact=self.blob(artifact))
             else:
                 # The reason becomes the attempt's summary, so the next round's worker reads it.
                 status = "provider_error" if failed else "protocol_error"
                 effect.update(status=status, reason=reason)
                 effect["stop"] = self.record(
-                    request, parent, ref, None, None, status, reason, "", [], None, timed_out=timed_out
+                    request, parent, ref, None, None, status, reason, "", [], None, cut_off=cut_off
                 )
         return effect
 
-    def record(self, req, parent, ref, code, score, status, summary, change, feedback, eid, timed_out=False):
+    def record(self, req, parent, ref, code, score, status, summary, change, feedback, eid, cut_off=False):
         t = self.tracks[req.actor]
         t.busy = False
         cid = f"{req.actor}:{req.round}"
@@ -456,9 +522,19 @@ class State:
             eid,
         )
         self.candidates[cid] = candidate
+        if ref is not None:
+            t.combined.append(
+                dict(
+                    note=req.files["reference/note.md"],
+                    start_score=parent.score,
+                    score=score,
+                    status=status,
+                    improved=better(self.metric, score, parent.score),
+                )
+            )
         local = t.record(candidate, self.metric)
         if self.adaptive is not None:
-            self.adaptive.record_attempt(t, candidate, parent, ref, local, timed_out=timed_out)
+            self.adaptive.record_attempt(t, candidate, parent, ref, local, cut_off=cut_off)
         global_gain = better(self.metric, score, self.best.score if self.best else None)
         tie = (
             self.best
@@ -504,7 +580,7 @@ class State:
                 raise ValueError("invalid final repeat")
             artifact = self.best.artifact
         else:
-            artifact, req, parent, ref, notes, timed_out = self.pending.pop(eid)
+            artifact, req, parent, ref, notes, cut_off = self.pending.pop(eid)
         final = eid.startswith("final-")
         split = "heldout" if final and self.task.heldout else "training"
         instances = self.task.instances(split)
@@ -560,7 +636,7 @@ class State:
             self.best = c if score is not None else None
             for name, path in self.tree.paths.items():
                 direction = self.directions.get(path, {})
-                self.tracks[name] = Track(name, direction, c)
+                self.tracks[name] = Track(name, direction, c, judged={c.artifact})
             effect["triggered"] = self.cross()
         else:
             if entry["charge"]:
@@ -575,7 +651,7 @@ class State:
                 *notes,
                 feedback,
                 eid,
-                timed_out=timed_out,
+                cut_off=cut_off,
             )
         return effect
 
@@ -740,6 +816,7 @@ class State:
             tokens_per_unique_proposal=self.budget.tokens / len(self.unique) if self.unique else None,
             offer_slots=self.offer_slots,
             adoptions=self.adoptions,
+            repeated_offers=self.repeated_offers,
             failed_attempts=sum(x["score"] is None for x in self.trace),
             tool_events=self.tools,
             access_audit=self.access,

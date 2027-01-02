@@ -163,7 +163,7 @@ class AdaptivePolicy:
             self.idle[track.name] = 0
             self.since_gain[track.name] = 0
 
-    def record_attempt(self, track, candidate, parent, reference, local_gain, timed_out=False):
+    def record_attempt(self, track, candidate, parent, reference, local_gain, cut_off=False):
         """Update temporary memory, UCB reward, improvement cadence and speculative grace state."""
         name = track.name
         self.last_attempt[name] = candidate
@@ -213,7 +213,7 @@ class AdaptivePolicy:
 
         if self.cfg.speculative_grace > 0 and edited:
             ratio = changed_line_ratio(parent.artifact, candidate.artifact)
-            if timed_out or ratio >= self.cfg.speculative_edit_ratio:
+            if cut_off or ratio >= self.cfg.speculative_edit_ratio:
                 self.speculative[name] = SpeculativeBranch(
                     candidate=candidate,
                     remaining=self.cfg.speculative_grace,

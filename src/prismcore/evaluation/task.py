@@ -77,6 +77,8 @@ class Task:
     # The support files that belong to the task statement. None means the task does not say.
     statement: list | None = None
     evaluator: dict | None = None
+    # A command an agent can run in its workspace. It prints the candidate's score as its last line.
+    score: list | None = None
 
     def __post_init__(self):
         if (
@@ -112,6 +114,12 @@ class Task:
             or len(set(self.statement)) != len(self.statement)
         ):
             raise ValueError("statement must list distinct support files by name")
+        if self.score is not None and (
+            not isinstance(self.score, list)
+            or not self.score
+            or not all(isinstance(word, str) and word for word in self.score)
+        ):
+            raise ValueError("score must be a command, a nonempty list of strings")
         if self.evaluator is not None:
             check_evaluator(self.evaluator)
         encode(asdict(self))

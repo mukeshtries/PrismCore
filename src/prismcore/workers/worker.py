@@ -5,13 +5,15 @@ the same prompt and files and compares them with what was stored.
 """
 
 import re
+import shlex
 from importlib.resources import files
 
 from prismtrace.serialization import encode
 
 from ..orchestration.adaptive import unified_diff_text
-from ..orchestration.search import OFFER, OURS, select
+from ..orchestration.search import OFFER, OURS, better, select
 from ..providers.base import Request
+from .outline import outline
 from .protocol import DIRECTION
 
 PROMPTS = files("prismcore") / "prompts"
@@ -24,14 +26,20 @@ TEMPLATES = {
         "isolation",
         "recon",
         "redirect",
-        "worker_adaptive",
-        "receive_adaptive",
     )
 }
 FEEDBACK = "context/feedback.json"
 ATTEMPTS = "context/attempts.jsonl"
+COMBINED = "context/combined.jsonl"
 ANALYSIS = "context/analysis.md"
 LIMITS = "context/task_limits.json"
+TUNER, TUNING = "context/tune.py", "context/tune.json"
+TUNE = (files("prismcore") / "workers" / "tune.py").read_text()
+# A worker is told to finish its round in this many steps. A step is one command or one file edit.
+STEPS = 15
+# The provider cuts a round off when it goes on past this many. The room between the two lets a round that
+# runs a little over end by itself, with its summary and its reported usage.
+STEP_LIMIT = 20
 TEMPLATE = dict(
     root="split",
     group="split",
@@ -73,7 +81,17 @@ class Context:
     def __init__(self, task):
         self.task = task
 
-    def request(self, role, actor, number, files=None, artifact=None, workspace="", template=None, **fields):
+    def request(
+        self,
+        role,
+        actor,
+        number,
+        files=None,
+        artifact=None,
+        workspace="",
+        steps=None,
+        **fields,
+    ):
         """Agents find the task's files in their workspace. Tool-free roles get the statement's inlined."""
         task, agent = self.task, files is not None
         public = task.public
@@ -85,12 +103,12 @@ class Context:
             )
         else:
             public += "".join(inline(name, task.support[name]) for name in task.statement or ())
-        prompt = TEMPLATES[template or TEMPLATE[role]].format(
-            artifact=task.artifact, public_task=public, workspace=workspace, **fields
+        prompt = TEMPLATES[TEMPLATE[role]].format(
+            artifact=task.artifact, public_task=public, workspace=workspace, steps=STEPS, **fields
         )
         if agent:
             prompt += TEMPLATES["isolation"]
-        return Request(role, actor, number, prompt, files or {}, artifact, agent)
+        return Request(role, actor, number, prompt, files or {}, artifact, agent, steps)
 
     @staticmethod
     def attempts(role, track):
@@ -136,12 +154,14 @@ class Context:
             direction=describe(track.direction),
         )
 
-    def receiver(self, track, batch, metric, adaptive=False, analysis=None):
+    def receiver(self, track, batch, metric, barred=(), analysis=None):
+        """A barred offer may be combined, but the worker then starts from the track's own best."""
         role, name = "receiver", self.task.artifact
         contents = {
             f"best/{name}": track.best.artifact,
             "best/record.json": record(role, track.best),
             ATTEMPTS: self.attempts(role, track),
+            COMBINED: "".join(encode(row) + "\n" for row in track.combined),
         }
         workspace = ""
         if analysis:
@@ -150,14 +170,18 @@ class Context:
         for slot, offer in batch.items():
             contents[f"offers/{slot}/{name}"] = offer.artifact
             contents[f"offers/{slot}/record.json"] = record(role, offer, slot=slot)
+        starts = {
+            slot: OFFER if slot not in barred and better(metric, offer.score, track.best.score) else OURS
+            for slot, offer in batch.items()
+        }
         return self.request(
             role,
             track.name,
             track.round + 1,
             contents,
             workspace=workspace,
-            template="receive_adaptive" if adaptive else None,
             slots=", ".join(batch),
+            starts=", ".join(f"{slot} {start}" for slot, start in starts.items()),
             metric="lower scores are better" if metric == "min" else "higher scores are better",
             direction=describe(track.direction),
         )
@@ -184,6 +208,8 @@ class Context:
                 dict(id=parent.id, score=parent.score, status=parent.status, feedback=parent.feedback)
             ),
             ATTEMPTS: self.attempts(role, track),
+            TUNER: TUNE,
+            TUNING: encode(dict(artifact=name, metric=self.task.metric, score=self.task.score)),
         }
         workspace = combination = branch_context = ""
         if adaptive and analysis:
@@ -228,7 +254,15 @@ class Context:
                 f"- `reference/{name}` is {other}, {OWNERS[other]}. Only read it.\n\n"
                 f"Your track's orchestrator wrote what to integrate, using the same names:\n\n{note}\n"
             )
-        extra = dict(branch_context=branch_context) if adaptive else {}
+        code = {name: parent.artifact}
+        if reference:
+            code[f"reference/{name}"] = reference.artifact
+        scoring = (
+            f"It scores with `{shlex.join(self.task.score)}`."
+            if self.task.score
+            else 'This task has no scoring command of its own, so add `--score "COMMAND"`: '
+            "a command that prints the score as its last line."
+        )
         return self.request(
             role,
             track.name,
@@ -236,10 +270,13 @@ class Context:
             contents,
             name,
             workspace,
-            template="worker_adaptive" if adaptive else None,
+            steps=STEP_LIMIT,
             direction=describe(track.direction),
             combination=combination,
-            **extra,
+            branch_context=branch_context,
+            # Sorted, because a replayed task lists its files in the order of the log.
+            outline=outline(code | dict(sorted(self.task.support.items()))),
+            scoring=scoring,
         )
 
 

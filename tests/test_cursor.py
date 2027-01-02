@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from prismcore.config import Config
 from prismcore.evaluation.task import demo
 from prismcore.providers import cli, connect, cursor
 from prismcore.providers.base import Request, materialize, prepare
@@ -19,6 +20,7 @@ from prismcore.providers.codex import Codex
 from prismcore.providers.cursor import Cursor, classify, last_object, lent, parse_stream
 from prismcore.runtime.accounting import Budget
 from prismcore.runtime.engine import Run, audit
+from prismcore.workers.worker import STEP_LIMIT
 from prismtrace.serialization import encode, parse
 from prismtrace.storage import Store
 from tests.support import PREFIX, PYTHON, nested_sandbox, offline
@@ -194,7 +196,7 @@ class Prompt(unittest.TestCase):
         self.assertIn("`a.py`:\n\n````\nx = '```'\n\n````", text)
         self.assertIn("`context/b.json`:\n\n```\n{}\n```", text)
         self.assertNotIn("yyy", text)
-        self.assertIn("open them together in one step", text)
+        self.assertIn("open the parts you need of them together in one step", text)
         self.assertLess(text.index(cli.OTHERS), text.index("JSON Schema"))
         # Every file also stays in the workspace, for the tools.
         for name, content in self.files.items():
@@ -394,6 +396,19 @@ class Local(unittest.TestCase):
 
 @unittest.skipUnless(CURRENT, "needs a current Cursor CLI and the macOS sandbox")
 class RealCursor(Local):
+    def test_a_round_past_its_steps_is_cut_off(self):
+        def respond(turn):
+            if not turn.results:
+                return connect.write("candidate.json", "[5,5,3]")
+            return connect.shell("echo again")
+
+        with connect.serve(respond) as server:
+            cfg = Config.profile("solo", rounds=1, model=MODEL)
+            report = Run(self.root / "run", cfg, demo(), self.ready(server)).execute()
+        self.assertEqual((report["stop"], report["winner"]["artifact"]), ("rounds", "[5,5,3]"))
+        self.assertEqual(report["winner"]["summary"], f"stopped after {STEP_LIMIT} steps")
+        self.assertEqual(report, audit(self.root / "run"))
+
     def test_a_run_through_the_real_cli(self):
         (self.root / "secret.txt").write_text("TOP SECRET\n")
         (self.root / "AGENTS.md").write_text("PARENT RULES\n")

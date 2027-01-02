@@ -96,7 +96,7 @@ class Exchange(unittest.TestCase):
         self.assertIsNone(request.artifact)
         self.assertEqual(
             set(request.files),
-            {"best/candidate.json", "best/record.json", "context/attempts.jsonl"}
+            {"best/candidate.json", "best/record.json", "context/attempts.jsonl", "context/combined.jsonl"}
             | {f"offers/{slot}/{name}" for slot in batch for name in ("candidate.json", "record.json")},
         )
         self.assertEqual(request.files["offers/x/candidate.json"], request.files["offers/y/candidate.json"])

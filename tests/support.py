@@ -67,6 +67,12 @@ def edit(request, work, code, change="update", tokens=100):
     return reply(dict(summary="trial", change=change), tokens)
 
 
+def own_code(actor):
+    """A demo candidate that only this track of a nine-track run writes. Each one beats the initial one."""
+    group, track = (*map(int, actor.split(".")), 1)[:2]
+    return f"[{group},{track},2]"
+
+
 def records(work):
     """The offers of a receiver workspace, keyed by slot."""
     return {

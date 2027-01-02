@@ -11,7 +11,7 @@ from prismcore.evaluation.task import Task, load
 from prismcore.orchestration.search import Candidate, Track, decide
 from prismcore.providers.scripted import Scripted
 from prismcore.runtime.engine import Run, audit
-from prismcore.workers.worker import Context, Worker
+from prismcore.workers.worker import STEPS, Context, Worker
 from prismtrace.serialization import parse
 from prismtrace.storage import Store
 from tests import EXAMPLES
@@ -180,12 +180,24 @@ class Views(unittest.TestCase):
                 self.assertIn(expected, prompt)
                 self.assertEqual("# Combination" in prompt, name == "combination")
                 self.assertNotRegex(prompt, r"\{\w*\}")
-                first = "Improve the candidate in `route.txt` and submit it for evaluation.\n"
+                first = "Improve the candidate in `route.txt` with one idea and submit it for evaluation.\n"
                 self.assertTrue(prompt.startswith(first))
                 self.assertIn("the file may already hold its unfinished edits", prompt)
-                # How to work is the model's choice: no rule on ideas, variants or measuring.
-                self.assertNotIn("ideas.md", prompt)
-                self.assertNotRegex(prompt, "(?i)one improvement|variant|second idea")
+                # One short round: a step count, one idea, one tuning script and a reason to stop early.
+                self.assertIn(f"You have {STEPS} steps.", prompt)
+                self.assertIn("Pick one idea", prompt)
+                self.assertIn("after three tries without a real gain", prompt)
+                self.assertIn('add `--score "COMMAND"`', prompt)
+                self.assertIn("- `route.txt`: 2 lines", prompt)
+                self.assertEqual("- `reference/route.txt`: 2 lines" in prompt, name == "combination")
+        scored = Context(replace(routes(), score=["python3", "check.py"]))
+        self.assertIn(
+            "It scores with `python3 check.py`.",
+            scored.worker(combining, combining.best).prompt,
+        )
+        for score in ([], "check.py", [1], [""]):
+            with self.assertRaisesRegex(ValueError, "score"):
+                replace(routes(), score=score)
 
     def test_the_receiver_prompt_limits_testing(self):
         track = Track("1.1", way("1.1"), candidate("1.1", 50))

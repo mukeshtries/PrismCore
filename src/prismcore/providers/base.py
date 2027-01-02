@@ -15,6 +15,7 @@ class Request:
     files: dict = field(default_factory=dict)  # Relative path -> content of the private workspace.
     artifact: str | None = None  # The file to read back after the call.
     agent: bool = False  # An agent works in the workspace with tools. Otherwise one tool-free call.
+    steps: int | None = None  # How many commands and file edits one try may make. None means no limit.
 
 
 @dataclass
@@ -37,7 +38,9 @@ class Reply:
 # The assignment waits for a retry or a resume.
 HELD = ("transient", "limit", "auth", "interrupted")
 # The assignment is over. Trying the same request again would not help, or the run ended this call.
-ENDED = ("request", "timeout", "output")
+ENDED = ("request", "timeout", "steps", "output")
+# The model worked in these calls, whatever the result was worth. They prove that the provider works.
+ANSWERED = ("", "output", "steps")
 
 
 def fault_of(reply):

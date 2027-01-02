@@ -5,9 +5,11 @@ The offline test suite covers these requirements. Expected data lives in `tests/
 ## Search
 
 - Verify the direction tree, counts and fields, including K=2 and L=3. Inject distinctive sentinel strings into artifacts and score records. Prove neither enters any split request. Prove a worker cannot see another track's marker before exchange or after ignoring it.
-- In a nine-track reference run, prove no worker workspace or prompt holds another track's code unless that track adopted or combined it.
+- In a nine-track reference run, prove no worker workspace or prompt holds another track's code unless that track combined it.
 - In `exchange.json`, track labels also identify distinct initial artifacts. Each crossing is independent with all earlier thresholds consumed. Compare slot sets within each ordered batch. All tracks are active. For each half-budget case, reset the snapshot, attach distinct code and origin metadata, then check selection before and after one proposal. Preserve the direction. No reference survives into an ordinary round.
-- Simultaneous decisions must see the same frozen snapshot even if a different receiver adopts first. Check equal scores, duplicate payloads across slots, a lower-scoring reference, a rejected double combination and missing slots. A failed decision cannot partially apply an adoption.
+- Simultaneous decisions must see the same frozen snapshot even if a different receiver decides first. Check equal scores, duplicate payloads across slots, a lower-scoring reference, a rejected double combination and missing slots. A failed decision cannot partially apply an adoption.
+- At most half the tracks build on one family, under both metric directions, both commit orders and with the adaptive method, including while several receivers decide at once. A full family can still be read as the reference. The prompt names the starting candidate that the worker then gets.
+- An offer the track has already seen makes no call, also in a waiting batch and for the initial artifact, and the report and PrismTrace count it. A receiver that answers adopt changes nothing. A receiver reads what its track's earlier combinations gained. A paused run reaches the same decisions.
 - Test a local gain that loses globally, an imported improvement with no new evaluation, a failed proposal and a valid winner under both metric directions. Verify stop on all rounds completed and stop on budget. Run the reference topology with only a token budget set: it ends on tokens and fires all eleven migrations.
 - Check both exchange rules against hand-made offers under both metric directions, then in complete runs without a receiver call. Audit each run. A run without directions makes no direction call, and no prompt mentions one.
 - Fork-and-Flush: every phase starts from one state, only the leader runs between phases, the forks land at 33% and 66%, and a paused run resumes to the same result.
@@ -19,6 +21,8 @@ The offline test suite covers these requirements. Expected data lives in `tests/
 - A worker that uses tools, writes a 2,000-character change and reports no usage still has its candidate scored and its tokens estimated.
 - A missing, unreadable or oversized artifact is a failed attempt whose recorded reason reaches the next round. A failed call that edited the artifact is still evaluated.
 - Every attempt of a track appears in its next workspace.
+- A round may use its last step and still answer. One that goes past the limit is cut off, its edited artifact is scored, and the next round reads why. Prove it with a stub and with each real CLI.
+- The tuning script finds the best combination under both metric directions, changes nothing when none is better, stops on time, leaves no files behind and names each mistake.
 
 ## Cost and isolation
 

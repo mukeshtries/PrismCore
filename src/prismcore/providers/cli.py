@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 
 from ..process import kill
 from ..workers.protocol import text as one_line
-from ..workers.worker import inline
+from ..workers.worker import TUNER, inline
 from .base import collect, prepare, read_back, unstarted
 
 # The failure class of an HTTP status. Any other client error is a refused request.
@@ -28,7 +28,7 @@ SHOWN = (
 )
 OTHERS = (
     "\n\nEvery file you were given is named in this prompt, so you need not list the folder. When you need "
-    "files that are not shown here, open them together in one step."
+    "files that are not shown here, open the parts you need of them together in one step."
 )
 
 
@@ -64,7 +64,7 @@ def small_files(request, work):
 
     They are read now, not taken from the request, because an earlier try may have edited them.
     """
-    texts = {name: read_back(name, work)[0] for name in request.files}
+    texts = {name: read_back(name, work)[0] for name in request.files if name != TUNER}
     room, shown = SMALL, set()
     for name in sorted((name for name in texts if texts[name] is not None), key=lambda n: len(texts[n])):
         room -= len(texts[name])
@@ -166,10 +166,12 @@ class Cli:
             with self.session(root, request.role, request.agent) as (args, env, work):
                 prepare(request, work)
                 start = time.monotonic()
-                stdout, stderr, code, interrupted = self.execute(
-                    args, env, work, self.prompt(request, work), cancel
+                output = self.execute(
+                    args, env, work, self.prompt(request, work), cancel, self.beyond(request.steps)
                 )
-                reply = self.parse(stdout, stderr, code, interrupted)
+                reply = self.parse(*output)
+                if reply.fault == "interrupted" and not cancel.is_set():
+                    reply.error, reply.fault = f"stopped after {request.steps} steps", "steps"
                 reply.duration = time.monotonic() - start
                 reply.workspace = str(work)
                 if request.artifact:
@@ -178,8 +180,29 @@ class Cli:
         except LoginError as problem:
             return unstarted(request, root, error=str(problem), refused=True, fault="auth")
 
+    def beyond(self, limit):
+        """A check of the output so far: whether the agent has begun a step past its limit.
+
+        It counts the events that the finished call would record, so the limit and the report agree. The
+        last allowed step may end, and the agent may then still write its final message.
+        """
+        if limit is None:
+            return None
+        read = 0
+
+        def check(output):
+            nonlocal read
+            end = output.rfind(b"\n") + 1
+            if end == read:
+                return False
+            read = end
+            events = self.parse(output[:end].decode(errors="replace")).events
+            return sum(event.get("type") != "unknown" for event in events) > limit
+
+        return check
+
     @staticmethod
-    def execute(args, env, work, prompt, cancel):
+    def execute(args, env, work, prompt, cancel, beyond=None):
         # A file, not a pipe: after a timeout, communicate() may never send the rest of its input.
         with tempfile.TemporaryFile() as stdin:
             stdin.write(prompt.encode())
@@ -199,9 +222,9 @@ class Cli:
                 try:
                     stdout, stderr = proc.communicate(timeout=0.1)
                     break
-                except subprocess.TimeoutExpired:
+                except subprocess.TimeoutExpired as waiting:
                     # The run decides when a call ends. The adapter has no time limit of its own.
-                    if cancel.is_set():
+                    if cancel.is_set() or (beyond and beyond(waiting.output or b"")):
                         interrupted = True
                         kill(proc)
                         stdout, stderr = proc.communicate()

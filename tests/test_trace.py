@@ -60,7 +60,7 @@ class Numbers:
 def small(req, work, cancel):
     """Two tracks, three rounds, one exchange. The numbers in Stages.test_by_hand follow from this."""
     if req.role == "receiver":
-        slot, action = ("2", "adopt") if req.actor == "1" else ("1", "combine")
+        slot, action = ("2", "ignore") if req.actor == "1" else ("1", "combine")
         return reply(decisions({slot: action}), 20)
     if req.role != "worker":
         return None
@@ -119,9 +119,9 @@ class Stages(Case):
             [
                 ("1:1", "1-2", 1, 200, "initial", None, 90),
                 ("2:1", "1-3", 2, 300, "initial", None, 80),
-                ("1:2", "1-7", 1, 540, "2:1", None, 80),
+                ("1:2", "1-7", 1, 540, "1:1", None, 90),
                 ("2:2", "1-8", 1, 540, "2:1", "1:1", 85),
-                ("1:3", "1-9", 1, 540, "2:1", None, None),
+                ("1:3", "1-9", 1, 540, "1:1", None, None),
                 ("2:3", "1-10", 1, 640, "2:1", None, 70),
             ],
         )
@@ -134,7 +134,7 @@ class Stages(Case):
             [
                 (-10, 2, 1, False, None, True, True, True, 1),
                 (-20, 1, 1, False, None, True, True, True, 3),
-                (0, 0, 0, True, "2:1", False, False, False, 0),
+                (0, 0, 0, True, "1:1", False, False, False, 0),
                 (5, 2, 1, False, None, False, False, False, 1),
                 # Nothing was scored, so nothing is known about the edit.
                 (None, None, None, None, None, None, False, False, 0),
@@ -148,7 +148,7 @@ class Stages(Case):
                 *("track", "attempts", "improvements", "last_improved_round", "best", "best_score"),
                 records="tracks",
             ),
-            [("1", 3, 1, 1, "2:1", 80), ("2", 3, 2, 3, "2:3", 70)],
+            [("1", 3, 1, 1, "1:1", 90), ("2", 3, 2, 3, "2:3", 70)],
         )
         (pair,) = self.files["directions"]["similarity"]
         self.assertEqual((pair["milestone"], pair["tokens"], pair["call"]), (1, 300, "1-3"))
@@ -193,9 +193,9 @@ class Stages(Case):
             [
                 ("1", 1, "initial", 1, 0),
                 ("2", 1, "initial", 1, 0),
-                ("1", 2, "2:1", 1, 0),
+                ("1", 2, "1:1", 1, 0),
                 ("2", 2, "2:1", 1, 0),
-                ("1", 3, "2:1", 2, 1),
+                ("1", 3, "1:1", 2, 1),
                 ("2", 3, "2:1", 2, 1),
             ],
         )
@@ -207,7 +207,7 @@ class Stages(Case):
                 *("next", "next_score", "combine_change_from_own", "combine_change_from_offer"),
             ),
             [
-                ("1", "1-5", 320, "adopt", 90, 80, "2:1", "1:2", 80, None, None),
+                ("1", "1-5", 320, "ignore", 90, 80, "1:1", "1:2", 90, None, None),
                 ("2", "1-6", 340, "combine", 80, 90, "2:1", "2:2", 85, 5, -5),
             ],
         )
@@ -386,14 +386,15 @@ class Stages(Case):
                 )
                 return edit(req, work, code + "\n")
             if turn == ("1", 2):
-                # Combine round: parent is 2:1 (score 80), reference is 1:1 (score 90). Keep all 3 ref lines.
+                # Combine round: each of the two tracks keeps its own family, so the parent is 1:1 (score 90)
+                # and the reference is 2:1 (score 80). Keep all 3 ref lines.
                 code = "\n".join(
                     [
                         "70",
-                        "track_two_unique_mechanism_one = 10",
                         "track_one_unique_mechanism_alpha = 1",
-                        "track_one_unique_mechanism_beta = 2",
-                        "track_one_unique_mechanism_gamma = 3",
+                        "track_two_unique_mechanism_one = 10",
+                        "track_two_unique_mechanism_two = 20",
+                        "track_two_unique_mechanism_three = 30",
                     ]
                 )
                 return edit(req, work, code + "\n")

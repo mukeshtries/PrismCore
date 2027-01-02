@@ -18,7 +18,7 @@ from prismcore.providers.base import Reply, Request
 from prismcore.providers.scripted import Scripted
 from prismcore.runtime.engine import Run, audit, pause
 from prismtrace.storage import Store
-from tests.support import decisions, edit, live, offline, records, reply, stub, workspaces
+from tests.support import decisions, edit, live, offline, own_code, records, reply, stub, workspaces
 
 ROOT = Path(__file__).parents[1]
 DROPPED = "stream disconnected before completion: stream closed before response.completed"
@@ -474,7 +474,7 @@ class OneCall(Case):
                 tries.append((req.role, req.actor, req.round))
                 return answer
             if req.role == "worker":
-                return edit(req, work, "[1,0,0]")
+                return edit(req, work, own_code(req.actor))
             if req.role == "receiver":
                 return reply(decisions(dict.fromkeys(records(work), "ignore")))
 

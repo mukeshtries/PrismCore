@@ -13,7 +13,20 @@ from prismcore.providers.scripted import Scripted
 from prismcore.runtime.engine import Run, audit
 from prismtrace.storage import Store
 from tests import EXAMPLES, FIXTURES
-from tests.support import attempts, decisions, edit, external, ignore_all, offline, records, reply, workspaces
+from tests.support import (
+    attempts,
+    decisions,
+    edit,
+    external,
+    ignore_all,
+    offline,
+    own_code,
+    records,
+    reply,
+    workspaces,
+)
+from tests.test_workspace import Lines
+from tests.test_workspace import task as lines
 
 COSTS = json.loads((FIXTURES / "costs.json").read_text())
 
@@ -84,7 +97,7 @@ class Runtime(unittest.TestCase):
             if req.role == "worker":
                 if req.actor == "1.1":
                     return edit(req, work, "[5,5,2]", "SECRET_TRACK")
-                return edit(req, work, "[8,8,8]", "ordinary")
+                return edit(req, work, "[7,8,8]" if req.actor == "2.2" else "[8,8,8]", "ordinary")
             if req.role == "receiver":
                 return ignore_all(work)
 
@@ -125,21 +138,30 @@ class Runtime(unittest.TestCase):
                     actual = counts
                 self.assertEqual(actual, {k: v for k, v in case.items() if k != "case"})
 
-        # One charge crosses all thresholds. All receivers have eleven subsequent rounds.
+        # From round 2 on, the last track crosses one threshold per round. Every track has a new best by
+        # then, so every offer is a first-time one.
+        gaps = iter((700, 1000, 500, 500, 1000, 1000, 1000, 1000, 500, 500, 1000))
+
         def script(req, work, cancel):
             if req.role == "worker":
-                return edit(req, work, "[1,2,3]", tokens=8800 if req.actor == "1.1" and req.round == 1 else 1)
+                code = f"{100 - req.round}\n{req.actor}\n"
+                return edit(
+                    req,
+                    work,
+                    code,
+                    tokens=next(gaps) if req.actor == "3.3" and req.round in range(2, 13) else 1,
+                )
             if req.role == "receiver":
                 return ignore_all(work, 1)
 
-        report = self.run_case(offline(rounds=12, reserve=10), script)
+        report = self.run_case(offline(rounds=13, reserve=10), script, lines(), scorer=Lines())
         self.assertEqual(report["calls"]["receiver"], cases[3]["receiver"])
         self.assertEqual(report["offer_slots"], cases[3]["offer_slots"])
         half = [item for item in report["decisions"] if item["time"] == 50]
         self.assertEqual(len(half), cases[2]["receiver"])
         self.assertEqual(sum(len(item["actions"]) for item in half), cases[2]["offer_slots"])
         self.assertEqual({item["track"] for item in half}, set(report["actors"]) - {"root", "1", "2", "3"})
-        self.assertEqual(report["calls"]["worker"], 108)
+        self.assertEqual((report["calls"]["worker"], report["repeated_offers"]), (117, 0))
         self.assertEqual(report["stop"], "rounds")
         self.assertEqual(audit(self.root / "case"), report)
 
@@ -150,24 +172,31 @@ class Runtime(unittest.TestCase):
         def script(req, work, cancel):
             raw = {k: v for k, v in rows[req.role].items() if k not in ("count", "role")}
             if req.role == "worker":
-                body = edit(req, work, "[1,2,3]").body
+                body = edit(req, work, own_code(req.actor)).body
             elif req.role == "receiver":
                 body = ignore_all(work).body
             else:
                 body = Scripted.split(req.prompt)
             return Reply(body, [raw])
 
-        cfg = offline(tokens=fixture["token_limit"], rounds=2)
+        # The first threshold falls in round 1, before any track has a scored candidate to offer. The
+        # second falls in round 2, so this trace holds one more row of workers than the fixture.
+        cfg = offline(tokens=fixture["token_limit"], rounds=3)
         report = self.run_case(
             cfg,
             script,
             pause_when=lambda state: (
-                state.calls["receiver"] + sum(r.role == "receiver" for r, *_ in state.active.values()) == 9
+                state.calls["receiver"] + sum(r.role == "receiver" for r, *_ in state.active.values())
+                == rows["receiver"]["count"]
             ),
         )
-        self.assertEqual(report["milestones"], fixture["expected_milestones_percent"])
-        self.assertEqual(report["usage"]["simulated"], fixture["expected_cumulative_after_each_row"][-1])
-        self.assertEqual(sum(report["calls"].values()), fixture["expected_total_invocations"])
+        self.assertEqual(report["milestones"], [*fixture["expected_milestones_percent"], 20])
+        workers = rows["worker"]["count"]
+        extra = workers * (rows["worker"]["input"] + rows["worker"]["output"])
+        total = fixture["expected_cumulative_after_each_row"][-1]
+        self.assertEqual(report["usage"]["simulated"], total + extra)
+        self.assertEqual(sum(report["calls"].values()), fixture["expected_total_invocations"] + workers)
+        self.assertEqual(report["repeated_offers"], 2 * 9)
 
     def test_min_max_and_failed_attempts(self):
         for metric in ("min", "max"):
@@ -244,24 +273,23 @@ class Runtime(unittest.TestCase):
                 seen.append(req)
                 return edit(req, work, "[5,5,2]" if req.actor == "1.1" else "[0,0,0]")
             if req.role == "receiver":
-                return reply(
-                    decisions({slot: "adopt" if slot == "1.1" else "ignore" for slot in records(work)})
-                )
+                return reply(decisions(dict.fromkeys(records(work), "combine")))
 
         cfg = offline(k=2, depth=2, rounds=2, schedule="rounds", levels={1: [1]})
         report = self.run_case(cfg, script)
         self.assertEqual(report["instance_evaluations"], 7)
         self.assertEqual(report["calls"]["worker"], 8)
-        self.assertEqual(report["adoptions"], 1)
+        # The other tracks still hold the initial artifact, which is new to nobody.
+        self.assertEqual((report["calls"]["receiver"], report["repeated_offers"]), (1, 3))
         first, second = (r for r in seen if r.actor == "1.2")
         donor = next(r for r in seen if r.actor == "1.1")
-        # The track continues from the adopted candidate and keeps its own direction.
+        # The track continues from the stronger candidate and keeps its own direction.
         self.assertEqual(second.files["candidate.json"], "[5,5,2]")
-        self.assertEqual(second.prompt, first.prompt)
+        self.assertEqual(second.files["reference/candidate.json"], "[0,0,0]")
+        self.assertTrue(second.prompt.startswith(first.prompt.rstrip()[:300]))
         self.assertNotEqual(second.prompt, donor.prompt)
         rows = attempts(second.files["context/attempts.jsonl"])
-        self.assertEqual([row["id"] for row in rows], ["1.2:1", "1.1:1"])
-        self.assertFalse(any(path.startswith("reference/") for path in second.files))
+        self.assertEqual([row["id"] for row in rows], ["1.2:1"])
 
     def test_no_valid_solution(self):
         task = Task("public", "bad", "min", [[0, 0, 0]])
@@ -339,13 +367,13 @@ class Runtime(unittest.TestCase):
     def test_bad_receiver_ignores_entire_batch(self):
         def script(req, work, cancel):
             if req.role == "worker":
-                return edit(req, work, "[5,5,2]" if req.actor == "1.1" else "[0,0,0]")
+                return edit(req, work, own_code(req.actor))
             if req.role == "receiver":
-                return reply(decisions({sorted(records(work))[0]: "adopt"}))
+                return reply(decisions({sorted(records(work))[0]: "combine"}))
 
         cfg = offline(k=2, depth=2, schedule="rounds", levels={1: [1], 2: [1]}, rounds=2)
         result = self.run_case(cfg, script)
-        self.assertEqual(result["adoptions"], 0)
+        self.assertFalse(any(row["reference"] for row in result["trace"]))
         self.assertTrue(all(x["status"] == "protocol_error" for x in result["decisions"]))
         # The record says what was wrong with the structure.
         self.assertTrue(
@@ -373,16 +401,16 @@ class Runtime(unittest.TestCase):
     def test_estimates_trigger_migration_and_account_for_subsets(self):
         def script(req, work, cancel):
             if req.role == "worker":
-                return Reply(edit(req, work, "[1,2,3]").body, [{"input": 90}])
+                return Reply(edit(req, work, own_code(req.actor)).body, [{"input": 90}])
             if req.role == "receiver":
                 return ignore_all(work, 10)
             raw = {"input": 80, "output": 20, "cached_input_subset": 30, "reasoning_subset": 12}
             return Reply(Scripted.split(req.prompt), [raw])
 
-        cfg = offline(k=2, depth=2, tokens=10000, rounds=2, max_response=100, reserve=100)
+        cfg = offline(k=2, depth=2, tokens=17000, rounds=3, max_response=100, reserve=100)
         report = self.run_case(cfg, script)
         self.assertEqual(report["calls"]["receiver"], 4)
-        self.assertEqual(report["usage"]["estimated"], 8 * 190)
+        self.assertEqual(report["usage"]["estimated"], 12 * 190)
         self.assertEqual(report["roles"]["group"]["cached_input_subset"], 60)
         self.assertEqual(report["roles"]["root"]["reasoning_subset"], 12)
         self.assertEqual(report["usage"]["reported"], 0)

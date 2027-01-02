@@ -374,33 +374,35 @@ class AdaptiveRuns(unittest.TestCase):
         )
         path, report = self.run_adaptive(cfg, script=script)
         t1_rows = [r for r in load(path)["worker_rounds"]["records"] if r["track"] == "1"]
-        # Round 2 combines (parent=2:1, ref=1:1 -> 1:2=95), Round 3 refines 1:2 via combine grace -> 55!
-        self.assertEqual(t1_rows[1]["reference"], "1:1")
+        # Each of two tracks keeps its own family, so round 2 starts from 1:1 with the stronger 2:1 as its
+        # reference (1:2=95). Round 3 refines 1:2 through the combine grace and reaches 55.
+        self.assertEqual((t1_rows[1]["parent"], t1_rows[1]["reference"]), ("1:1", "2:1"))
         self.assertEqual(t1_rows[2]["parent"], "1:2")
         self.assertEqual(t1_rows[2]["score"], 55.0)
 
     def test_dynamic_redirection_respawns_stalled_track_from_frontier_and_traces(self):
         def script(req, work, cancel):
             if req.role == "worker":
-                if req.actor == "2":
+                if req.actor != "1.1":
                     val = float((work / req.artifact).read_text().splitlines()[0])
-                    return edit(req, work, f"{val - 15}\nleader:{req.round}\n")
-                # Track 1 never improves on its own until redirected to seed from track 2!
+                    step = 15 if req.actor == "2.2" else 5
+                    return edit(req, work, f"{val - step}\nfrom {req.actor}:{req.round}\n")
+                # Track 1.1 never improves on its own until redirected to seed from track 2.2!
                 val = float((work / req.artifact).read_text().splitlines()[0])
                 if val < 100:
                     return edit(req, work, f"{val - 5}\nrespawned:{req.round}\n")
                 return edit(req, work, "100\nstalled\n")
             if req.role == "redirect":
-                self.assertIn("frontier/2/record.json", req.files)
+                self.assertIn("frontier/2.2/record.json", req.files)
                 return Reply(
                     {
-                        "diagnosis": "Track 1 plateaued at 100 while track 2 reached a lower score.",
+                        "diagnosis": "Track 1.1 plateaued at 100 while track 2.2 reached a lower score.",
                         "direction": {
                             "representation": "Respawned representation",
                             "construction": "Respawned construction",
                             "improvement": "Respawned improvement",
                         },
-                        "seed": "2",
+                        "seed": "2.2",
                     },
                     [dict(input=12, output=12)],
                 )
@@ -408,7 +410,7 @@ class AdaptiveRuns(unittest.TestCase):
 
         cfg = adaptive_cfg(
             k=2,
-            depth=1,
+            depth=2,
             rounds=6,
             recon=True,
             schedule="off",
@@ -421,15 +423,15 @@ class AdaptiveRuns(unittest.TestCase):
         self.assertEqual(report["calls"]["redirect"], 1)
         self.assertEqual(len(report["redirections"]), 1)
         redir = report["redirections"][0]
-        self.assertEqual(redir["track"], "1")
-        self.assertEqual(redir["seed"], "2")
-        self.assertTrue(redir["seed_id"].startswith("2:"))
+        self.assertEqual(redir["track"], "1.1")
+        self.assertEqual(redir["seed"], "2.2")
+        self.assertTrue(redir["seed_id"].startswith("2.2:"))
 
-        # Track 1 should have improved after respawning from track 2's frontier candidate!
+        # Track 1.1 should have improved after respawning from track 2.2's frontier candidate!
         t1_best = min(
             r["score"]
             for r in load(path)["worker_rounds"]["records"]
-            if r["track"] == "1" and r["score"] is not None
+            if r["track"] == "1.1" and r["score"] is not None
         )
         self.assertLess(t1_best, 100.0)
 
@@ -443,7 +445,7 @@ class AdaptiveRuns(unittest.TestCase):
         self.assertIn("recon", summary["roles"])
         text = format_summary(summary)
         self.assertIn("Redirections (1):", text)
-        self.assertIn("seed=2", text)
+        self.assertIn("seed=2.2", text)
 
     def test_pause_resume_and_fork_preserve_adaptive_replay_and_tuning_knobs(self):
         path = self.root / "pausable"

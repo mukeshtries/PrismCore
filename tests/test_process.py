@@ -38,6 +38,7 @@ from prismcore.providers.scripted import Scripted
 from prismcore.runtime.accounting import Budget
 from prismcore.runtime.engine import Run, audit
 from prismcore.workers.protocol import schema
+from prismcore.workers.worker import STEP_LIMIT
 from prismtrace.storage import Store
 from tests import EXAMPLES, responses
 from tests.support import PER_INSTANCE, PREFIX, PYTHON, external, nested_sandbox, offline, stub, workspaces
@@ -677,7 +678,7 @@ class Kernel(unittest.TestCase):
     def test_nothing_is_vendored(self):
         self.assertEqual(
             sorted(p.name for p in (EXAMPLES / "kernel").iterdir() if p.name != "__pycache__"),
-            ["README.md", "build.py", "driver.py", "task.json"],
+            ["README.md", "build.py", "driver.py", "score.py", "task.json"],
         )
         self.assertEqual(self.task.initial, Path(KERNEL, "perf_takehome.py").read_text())
         self.assertEqual(self.task.artifact, "perf_takehome.py")
@@ -724,7 +725,13 @@ class Kernel(unittest.TestCase):
             self.assertEqual(
                 set(first["files"]),
                 {"perf_takehome.py", "problem.py", "tests/frozen_problem.py", "tests/submission_tests.py"}
-                | {"context/feedback.json", "context/attempts.jsonl"},
+                | {
+                    "context/feedback.json",
+                    "context/attempts.jsonl",
+                    "context/tune.py",
+                    "context/tune.json",
+                    "score.py",
+                },
             )
             self.assertNotIn("driver.py", "".join(first["files"]))
             self.assertEqual(report, audit(Path(tmp) / "run"))
@@ -849,6 +856,20 @@ class RealCli(unittest.TestCase):
             else:
                 check_tools(payload)
 
+    def test_a_round_past_its_steps_is_cut_off(self):
+        def respond(payload):
+            step = responses.step(payload)
+            return self.respond(payload) if step < 2 else [responses.shell(step + 1, "echo again")]
+
+        with responses.serve(respond) as server:
+            cfg = Config.profile("solo", rounds=1, model=MODEL)
+            report = Run(self.root / "run", cfg, demo(), self.provider(server)).execute()
+        self.assertEqual((report["stop"], report["winner"]["artifact"]), ("rounds", "[5,5,3]\n"))
+        self.assertEqual(report["winner"]["summary"], f"stopped after {STEP_LIMIT} steps")
+        # The stand-in answers at once, so a few more requests fit in before the output is read again.
+        self.assertLess(len(server.requests), 2 * STEP_LIMIT)
+        self.assertEqual(report, audit(self.root / "run"))
+
     def test_missing_usage_is_estimated(self):
         with responses.serve(self.respond, silent=True) as server:
             cfg = Config.profile("solo", rounds=1, model=MODEL)
@@ -893,10 +914,12 @@ class RealCli(unittest.TestCase):
             return [responses.message({"decisions": rows})]
         step = responses.step(payload)
         if step == 0:
+            # Each track writes its own code, or its offers would be repeats.
+            code = "[5,5,4]" if "array 2" in self.prompt_text(payload) else "[5,5,3]"
             return [
                 responses.patch(
                     1,
-                    "*** Begin Patch\n*** Update File: candidate.json\n@@\n-[0,0,0]\n+[5,5,3]\n*** End Patch\n",
+                    f"*** Begin Patch\n*** Update File: candidate.json\n@@\n-[0,0,0]\n+{code}\n*** End Patch\n",
                 )
             ]
         return [responses.message({"summary": "moved", "change": "to the target"})]

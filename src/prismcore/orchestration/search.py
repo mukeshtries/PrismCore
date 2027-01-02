@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from itertools import product
 from math import isfinite
 
-from ..workers.protocol import validate_decisions
+from ..workers.protocol import ACTIONS, validate_decisions
 
 # The owners of a combination's two candidates: the track's own best, whoever wrote it, and the offered one.
 OURS, OFFER = "OURS", "OFFER"
@@ -16,6 +16,18 @@ def better(metric, a, b):
     if a is None:
         return False
     return b is None or (a < b if metric == "min" else a > b)
+
+
+def family(candidates, candidate):
+    """The first candidate of the line that this one continues, or None for the initial artifact.
+
+    Every track starts a line of its own. A combination belongs to the line of its starting candidate.
+    """
+    if candidate.parent is None:
+        return None
+    while candidate.parent != "initial":
+        candidate = candidates[candidate.parent]
+    return candidate.id
 
 
 @dataclass(frozen=True)
@@ -50,6 +62,14 @@ class Track:
     queue: list = field(default_factory=list)
     served: bool = False
     busy: bool = False
+    # The initial artifact, and every one its orchestrator decided on.
+    judged: set = field(default_factory=set)
+    combined: list = field(default_factory=list)  # What each combination brought across and gained.
+
+    def fresh(self, batch):
+        """The offers whose code the track has neither decided on nor held."""
+        known = self.judged | {c.artifact for c in self.history} | {self.best.artifact}
+        return {slot: offer for slot, offer in batch.items() if offer.artifact not in known}
 
     def record(self, candidate, metric, imported=False):
         self.history.append(candidate)
@@ -159,8 +179,10 @@ def rule(policy, track, batch, metric):
     return {"decisions": rows}
 
 
-def decide(track, batch, response, metric):
-    actions = validate_decisions(response, batch)
+def decide(track, batch, response, metric, allowed=ACTIONS, barred=()):
+    """Apply one decision per slot. A combination starts from the stronger candidate, except that a
+    barred offer is never the starting one."""
+    actions = validate_decisions(response, batch, allowed)
     if track.pair is not None:
         raise ValueError("unconsumed combination")
     for slot, offer in batch.items():
@@ -172,7 +194,7 @@ def decide(track, batch, response, metric):
             if track.best.artifact == other.artifact:
                 return "redundant"
             start, ref, owners = track.best, other, (OURS, OFFER)
-            if better(metric, other.score, track.best.score):
+            if slot not in barred and better(metric, other.score, track.best.score):
                 start, ref, owners = other, track.best, (OFFER, OURS)
             track.pair = (start, ref, action["note"], owners)
             return "combine"

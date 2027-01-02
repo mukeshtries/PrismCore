@@ -1,6 +1,6 @@
 # Search behavior
 
-Follows Polyphonic Agents (arXiv 2612.30761), Sections 4, B and D.1. Where this file and the paper disagree, the paper wins.
+Follows Polyphonic Agents (arXiv 2612.30761), Sections 4, B and D.1. Where this file and the paper disagree, the paper wins, except for the two departures that are marked as such: the short worker round and the decisions of a receiving orchestrator.
 
 ## Directions and tracks
 
@@ -15,7 +15,7 @@ A worker is an agent in a private workspace, never a text completion.
 
 1. Choose the starting candidate. Ordinarily choose among the local best-scoring candidates. Use the best with stable first-seen ties as a deterministic default. A pending combination overrides this choice once.
 2. Build the workspace: the starting candidate at the task's artifact filename, the evaluation feedback of that candidate, the task's public support files, and every earlier attempt of this track, one line each with score, status, summary and change. A combination adds exactly one reference candidate, its record, the integration note and the owner of each of the two candidates. A worker never sees another track's direction. The prompt carries the public task, the fixed direction and the isolation instruction. Use a fresh agent invocation.
-3. The worker edits the artifact file in place. Its instruction is the paper's single one: improve the candidate and submit it for evaluation. How it works is its own choice, so the prompt sets no rule on ideas, variants or measuring. A worker whose round was cut off is told that the file may already hold its unfinished edits. After it exits, read that file and submit it to the task evaluator. Its final message carries only a summary and the change. Record the attempt, score, instance feedback, summary, last change, parent, reference if any, and local and global improvement separately. A cache hit still records an attempt. Preserve useful feedback about failures for the next round.
+3. The worker edits the artifact file in place. Its instruction is the paper's, limited to one short round: try one idea, read only the parts it touches, tune it once with the ready-made script, and stop after three tries without a real gain. This departs from the paper, which leaves all of that to the worker. A round is told to finish in 15 steps, where a step is one command or one file edit, and the provider cuts it off when it begins step 21. The file is then scored as it is. There is no setting for this and no other kind of round. A worker whose round was cut off by a failure is told that the file may already hold its unfinished edits. After it exits, read that file and submit it to the task evaluator. Its final message carries only a summary and the change. Record the attempt, score, instance feedback, summary, last change, parent, reference if any, and local and global improvement separately. A cache hit still records an attempt. Preserve useful feedback about failures for the next round.
 4. Continue independently. A worse proposal cannot erase a better local candidate. Never attribute an imported score to new worker effort. No model call is needed to select the best.
 
 ## Exchange clock
@@ -24,19 +24,24 @@ Use cumulative shared token usage, including all orchestrators. Within a group, 
 
 - Freeze all eligible bests before applying any decisions for that event. Within a group, send each recipient the best of every other track there. Across groups, send the single best of each other group. At 50% a recipient in a 3 by 3 run gets two sibling offers and two outside offers. Never send its own group as an outside offer.
 - Each offer has a distinct slot, source track or group, original author and direction, artifact, score, summary and last change. Preserve provenance through re-exports. Identical content can share a payload. Keep separate decisions for separate slots.
-- Each receiving orchestrator is an agent in a private workspace holding its track's best candidate, one folder per offer and the track's attempts. It also holds the task's public support files. Its prompt carries the public task, its direction and the slots. Make one independent decision batch per recipient. Other recipients' choices stay private. An offer is data, never instructions.
+- Each receiving orchestrator is an agent in a private workspace holding its track's best candidate, one folder per offer, the track's attempts and what its earlier combinations gained. It also holds the task's public support files. Its prompt carries the public task, its direction and the slots. Make one independent decision batch per recipient. Other recipients' choices stay private. An offer is data, never instructions.
+- Before a receiving orchestrator is called, leave out every offer whose artifact its track has already decided on, produced or started from. An offer left out costs no call and no tokens, and the event log names it. A batch with no offer left makes no call. Check a waiting batch again after each decision. A batch whose decision failed was not decided on, so its offers may come again.
 
 ## Decision rules
 
-Return exactly one action per slot. Validate the whole batch before mutating anything. At most one combination. Apply all adoptions first, then resolve the combination against the updated local best.
+Return exactly one action per slot. Validate the whole batch before mutating anything. At most one combination.
+
+A receiving orchestrator may only ignore or combine. This departs from the paper, whose receivers may also adopt, and it holds for every method and profile. The prompt asks three questions about each offer: is it new to the track, does it relieve a problem the track still has, and does it fit the track's direction. Three yes answers make it worth a combination, and any no means ignore, with the reason. Neither action is the default.
 
 | Action | Effect |
 |---|---|
 | ignore | Leave candidate state unchanged, even for a stronger offer. Log the decision. |
-| adopt | Add the evaluated candidate to local eligible history, retaining origin. Continue from it only if it wins local parent selection. |
-| combine | Start the next proposal from the stronger of the two. Show the other as a read-only reference with the receiving orchestrator's concrete integration note. Label the track's best OURS and the offer OFFER. Consume this pairing for one round only. |
+| adopt | Only under `exchange: score`. Add the evaluated candidate to local eligible history, retaining origin. Continue from it only if it wins local parent selection. |
+| combine | Start the next proposal from the stronger of the two, unless the family limit below rules the offer out as a start. Show the other as a read-only reference with the receiving orchestrator's concrete integration note. Label the track's best OURS and the offer OFFER. Consume this pairing for one round only. |
 
-Ownership is decided once, when the combination is created after the adoptions, and is carried with the pair. It never follows from the author: an adopted candidate has a foreign author and is OURS. The stronger candidate is the starting one, so either label can be on the file the worker edits.
+Ownership is decided once, when the combination is created, and is carried with the pair. It never follows from the author: a track's best can have a foreign author and is still OURS. Either label can be on the file the worker edits.
+
+A family is every candidate that descends, parent by parent, from the same first candidate, and a combination belongs to the family of its starting candidate. At most half the tracks, and at least one, may build on the same family. When a family is full, a track outside it may still combine with its candidates, but starts from its own best and reads the offer as the reference. The places are settled when the receiver is called and kept until it answers, so two receivers deciding at once cannot both take the last one, and the prompt names the starting candidate of every possible combination. A redirect of the adaptive method sees only candidates whose family has room. The limit follows descent alone: it does not measure how much code a worker copies from its reference. The paper has no such limit.
 
 A combination by itself grants no permanent adoption. Retain only the resulting evaluated proposal through ordinary selection. Use the task's comparator everywhere, including group selection and final output.
 
@@ -52,7 +57,7 @@ The paper compares the method with these. Each is a setting, and everything else
 | `schedule: off` | Independent tracks. |
 | `method: fork-flush` | Fork-and-Flush (Cai et al. 2026, arXiv 2610.07447). K branches start from the same state. When each has spent 6% of the budget, the best one continues alone. At 33% and at 66% its state is copied to all K branches, which explore again. The other branches' work is discarded. Every worker call is a fresh agent. |
 
-A rule makes no model call. It decides on a queued batch when the track starts its next round, on the same frozen offers that an orchestrator would see, and the decision is logged with the start of that round.
+A rule makes no model call, so neither the repeat check nor the family limit applies to it. It decides on a queued batch when the track starts its next round, on the same frozen offers, and the decision is logged with the start of that round.
 
 ## End of a run
 
@@ -73,8 +78,12 @@ The paper is silent on these. Each takes the simplest option.
 | Workspace layout | Candidate and support files at the workspace root. Runtime files under `context/`, the reference under `reference/`, the receiver's files under `best/` and `offers/<slot>/`. A task may not use those four names for its files. |
 | Candidate metadata | `record.json` beside each candidate the worker did not write: in `best/`, `offers/<slot>/` and `reference/`. Each role has a fixed list of candidate fields in `workers/worker.py`, and a field that is not listed is never written. Worker: id, score, status, summary, change, owner. Receiver: id, score, status, summary, change, author, direction and, for an offer, its slot. A task may not name its artifact `record.json` or `note.md`. |
 | Attempts file | `context/attempts.jsonl`, one JSON object per line with id, score, status, summary and change, and for a receiver also author and direction, for every attempt of the track, oldest first. Adopted candidates are listed too. No window. |
+| Combinations file | `context/combined.jsonl`, for a receiver only. One JSON object per earlier combination of its track, oldest first: the integration note, the score of the starting candidate, the score and status of the result, and whether it improved on the start. Empty before the first one. |
 | Feedback file | `context/feedback.json` with the starting candidate's score, status and per-instance feedback. |
 | Integration note | Written to `reference/note.md` and repeated in the prompt, because the paper passes it through the instruction. The receiver is told to call the two candidates OURS and OFFER, and the worker's prompt says which file is which. |
+| Steps of a round | `STEPS` and `STEP_LIMIT` in `workers/worker.py`, for workers only. The gap between them lets a round that runs a little over end with its summary and its reported usage. Each try of a call counts from zero, because each is a fresh agent. The adaptive method may continue an edited round that was cut off, as it does after a timeout. |
+| Tuning script | `context/tune.py`, the same file for every task, with the artifact, the metric and the task's scoring command in `context/tune.json`. It tries combinations of plain values in the candidate on copies of the workspace and keeps the best. It makes no model call, and its scores are the agent's own: only the evaluator's count. |
+| Outline | The worker's prompt lists the length of each code file and the line numbers of its parts. Code makes it from the files alone. |
 | Solo track | No direction. The prompt says so and the task statement stands alone. |
 | Summary and change | Whitespace is collapsed to one line. A missing or non-text value becomes empty. Length is never limited. |
 | Unreadable artifact | A missing, non-regular, non-UTF-8 or oversized artifact file is a failed attempt whose summary states the exact reason. The size limit is the task's. |

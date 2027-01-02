@@ -53,11 +53,7 @@ def marked(req, work, cancel):
     if req.role == "receiver":
         offers = records(work)
         order = sorted(offers, key=lambda slot: (offers[slot]["score"], slot))
-        actions = dict.fromkeys(offers, "ignore")
-        first = "adopt" if int(req.actor[-1]) % 2 else "combine"
-        actions[order[0]] = first
-        if len(order) > 2:
-            actions[order[1]] = "combine" if first == "adopt" else "adopt"
+        actions = dict.fromkeys(offers, "ignore") | {order[0]: "combine"}
         return reply(decisions(actions, "carry the other track's signatures over"), 20)
 
 
@@ -82,10 +78,10 @@ class Workspaces(unittest.TestCase):
         self.assertGreater(min(row["calls"] for name, row in report["actors"].items() if "." in name), 11)
         self.assertEqual(report, audit(self.root / "case"))
 
-        # Walk the log in order. A track may hold another track's code only after it adopted or combined it.
+        # Walk the log in order. A track may hold another track's code only after it combined it.
         store = Store(self.root / "case")
         started, allowed, crossings = {}, {}, 0
-        accepted = dict(adopt=0, combine=0, ignore=0)
+        accepted = dict(combine=0, ignore=0)
         for op, row in store.read():
             if op == "start":
                 effect = row["effect"]
@@ -128,7 +124,7 @@ class Workspaces(unittest.TestCase):
             self.assertLess(len(call["prompt"]), 5_000)
         taken = [d for d in report["decisions"] if d["time"] == 50]
         self.assertEqual({d["status"] for d in taken}, {"combine"})
-        self.assertEqual(sum(a["action"] != "ignore" for d in taken for a in d["actions"]), 18)
+        self.assertEqual(sum(a["action"] != "ignore" for d in taken for a in d["actions"]), 9)
         combined = [call for call in workspaces(store) if call["reference"]]
         self.assertTrue(combined)
         for call in combined:

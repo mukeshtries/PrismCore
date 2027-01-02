@@ -83,9 +83,15 @@ Every worker and every receiving orchestrator is an agent in a fresh private dir
 
 | Call | Workspace |
 |---|---|
-| Worker | The starting candidate at the task's artifact filename, the task's support files, `context/feedback.json` with that candidate's evaluation, and `context/attempts.jsonl` with every earlier attempt of the track, one line each |
+| Worker | The starting candidate at the task's artifact filename, the task's support files, `context/feedback.json` with that candidate's evaluation, `context/attempts.jsonl` with every earlier attempt of the track, one line each, and the tuning script `context/tune.py` with `context/tune.json` |
 | Worker, combine round | Also `reference/<artifact>`, `reference/record.json` and `reference/note.md`. The prompt says which file is OURS, the track's own best, which is OFFER, and which one to edit |
-| Receiver | `best/<artifact>` and `best/record.json`, one `offers/<slot>/` folder per offer with the candidate and its `record.json`, the task's support files, and `context/attempts.jsonl` |
+| Receiver | `best/<artifact>` and `best/record.json`, one `offers/<slot>/` folder per offer with the candidate and its `record.json`, the task's support files, `context/attempts.jsonl`, and `context/combined.jsonl` with what each earlier combination of the track brought across and gained |
+
+A receiver ignores an offer or combines it. An offer whose code its track has already seen never reaches it, and the report counts these as `repeated_offers`. At most half the tracks can build on the same original candidate. A track beyond that can still combine with it, but starts from its own best, and the report marks that decision `limited`.
+
+A worker round is short. The worker tries one idea and is told to finish in 15 steps, where a step is one command or one file edit. When it begins step 21 the call is stopped, and the file is scored as it is. Codex does not report the usage of a stopped call, so its charge is an estimate. The prompt lists the line numbers of each part of the code, so that the worker need not read whole files.
+
+To tune a candidate, the worker runs `python3 context/tune.py width=4,8,16 bias=-2:2`. It tries the combinations of these values, up to 300 in at most 90 seconds, and writes the best into the candidate if it beats the current one. It needs a command that prints the score as its last line: the task's `score`, or one that the worker gives with `--score`.
 
 The worker edits the artifact file in place and ends with a short message holding a summary and the change. The file is read after the call ends and scored. A long or multi-line summary is normalized. A missing, unreadable or oversized artifact is recorded as a failed attempt with the exact reason, which the next round sees in `context/attempts.jsonl`.
 
@@ -110,7 +116,7 @@ When a run ends or pauses, it writes these files to `<run>/prismtrace/`. After a
 | `worker_rounds` | One per attempt: parent, reference, score change, lines changed, whether the artifact is the parent's or an earlier candidate's |
 | `worker_behaviour` | One per try: commands, tool events, input and thinking tokens, versions, final state, and whether it timed out or was interrupted |
 | `parent_selection` | One per worker call: the parent, how often the track has used it, and rounds in a row without a gain. `parents` has totals |
-| `exchanges` | One per offered slot: own best, offer, action, the receiver's reason and note, whether the track was offered the same candidate before, and the score of the round that followed. An exchange rule gives the reason `rule`. `unserved` lists offers no receiver saw |
+| `exchanges` | One per offered slot: own best, offer, action, the receiver's reason and note, whether the track was offered the same candidate before, and the score of the round that followed. An exchange rule gives the reason `rule`. `unserved` lists offers no receiver saw, and `dropped` counts those left out because the track had already seen the same code |
 | `evaluator` | One per evaluation with its instance scores and times. `instances` has the range of each training instance. `noise` is the spread of the final repeats, null with fewer than two |
 | `budget` | One per charged try, with totals by role and track and the tokens spent since the last improvement. `model_calls` lists the usage of each model call in the try, null when the agent reports only totals, as Codex and Claude Code do |
 
@@ -163,6 +169,7 @@ A task file is a JSON object.
 | `artifact_bytes` | Optional size limit for a candidate |
 | `support` | Optional public files placed in every worker and receiver workspace, keyed by relative path |
 | `statement` | The names of the support files that belong to the task statement. Direction calls get their text in the prompt. Required, possibly as `[]`, for a task with support files in a run with orchestrators. List what is needed to understand the problem, not test or checking scripts |
+| `score` | Optional command, a list of strings, that an agent can run in its workspace to score the candidate. It prints the score as its last line and fails when the candidate is not valid. The tuning script uses it. It should take well under a second, and it never replaces the evaluator |
 | `metric` | `min` or `max` |
 | `training`, `heldout` | Instances. Held-out instances never reach an agent |
 | `repeats` | Independent final scoring repeats |

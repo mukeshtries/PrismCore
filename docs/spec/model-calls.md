@@ -1,6 +1,6 @@
 # Model calls and token control
 
-Follows Polyphonic Agents (arXiv 2612.30761), Sections 4 and A.3 and Appendix D and E. Where this file and the paper disagree, the paper wins.
+Follows Polyphonic Agents (arXiv 2612.30761), Sections 4 and A.3 and Appendix D and E. Where this file and the paper disagree, the paper wins, except for the departures marked in search.md.
 
 ## Profiles
 
@@ -19,8 +19,8 @@ Default CLI execution to offline. Keep live profile selection explicit. Do not s
 | Role | Kind | Input | Output |
 |---|---|---|---|
 | root, group | One tool-free call | Public task with its declared support files inlined, K and the assigned direction if any. Never a candidate, the initial artifact or a score | K directions with representation, construction and improvement |
-| worker | Agent in a private workspace | Prompt with task and direction. Workspace with the starting candidate, its feedback, support files, the track's attempts and an optional reference. In a combination the prompt names the owner of each file | The edited artifact file, plus a final message with summary and change |
-| receiver, unless an exchange rule decides | Agent in a private workspace | Prompt with task, direction, metric and slots. Workspace with the track's best, one folder per offer, support files and the track's attempts | One decision per slot |
+| worker | Agent in a private workspace | Prompt with task, direction, outline and the steps of the round. Workspace with the starting candidate, its feedback, support files, the track's attempts, the tuning script and an optional reference. In a combination the prompt names the owner of each file | The edited artifact file, plus a final message with summary and change |
+| receiver, unless an exchange rule decides | Agent in a private workspace | Prompt with task, direction, metric, slots and the starting candidate of each possible combination. Workspace with the track's best, one folder per offer, support files, the track's attempts and what its earlier combinations gained | One decision per slot, ignore or combine |
 
 Only direction generation is tool-free. A worker never returns code in a message.
 
@@ -30,6 +30,7 @@ Only direction generation is tool-free. A worker never returns code in a message
 - Build every role's request in one place, `Context.request` in `src/prismcore/workers/worker.py`, so every role gets the complete task. Agents get all support files in the workspace. Direction calls have no tools, so the support files listed in the task's `statement` are inlined in their prompt. A run with orchestrators whose task has support files and no `statement` fails before any model call.
 - Build each record from the role's list of candidate fields. An unlisted field stays hidden.
 - No artifact is inlined in a prompt. Each one is a file in the workspace, so neither prompt size nor a history window limits what a track can see.
+- Every step of an agent sends its whole conversation again, so the cost of a round grows with its steps times its context. Keep both small: limit the steps of a worker, give it an outline instead of whole files, and let one command of the tuning script test many settings.
 - No per-round coordinator, critic, reflection, rewrite or summarization call. Derive context and bookkeeping in code. An agent invocation may contain many provider turns. Count every turn, tool context and billable retry in the usage ledger.
 - Retry only a transient provider failure, with backoff, up to the limits in runtime.md. Charge usage even on failure. A call refused before generating a response costs nothing. A call that produced any message, command or file change was not refused: estimate its missing usage.
 
@@ -49,7 +50,7 @@ A worker's summary and change are normalized, never required. The runtime owns a
 
 Build a deterministic scripted provider plus noninteractive adapters for Codex CLI and Claude Code, the two agents of the paper, and for the Cursor CLI. All write the request's files into the call's directory and collect the artifact afterwards. A retry or a resume reuses the workspace in that directory and nothing else. The stand-in endpoint and the saved login share every setup step and differ only in the endpoint and the login itself. Validate supported flags and event fields against the installed CLI before live use. Never use a development session as a worker.
 
-Every model call repeats the CLI's own long instructions, so save the calls that only open small files. After the request's prompt, show an agent the small files of its workspace, smallest first, whole files only, up to 8,000 characters. Read them from the workspace when the try starts, because an earlier try may have edited them, and never through a link. They also stay in the workspace, and the agent keeps every tool. Direction calls get the prompt alone.
+Every model call repeats the CLI's own long instructions, so save the calls that only open small files. After the request's prompt, show an agent the small files of its workspace, smallest first, whole files only, up to 8,000 characters, and never the tuning script. Read them from the workspace when the try starts, because an earlier try may have edited them, and never through a link. They also stay in the workspace, and the agent keeps every tool. Direction calls get the prompt alone.
 
 For Codex and Claude Code, preflight also tries common programs inside the sandbox, and the prompt names those that do not run. Never open the sandbox further for them, and never ask an agent to check less. Claude Code names dozens of its own configuration files in every model call, so their directory has a short path. Commands can neither read nor write it.
 
@@ -65,6 +66,7 @@ Codex runs each role in one of two ways.
 | Shell and code mode | Disabled, with a pinned tool-free model entry | Enabled. Current models call the shell through code mode |
 | Web search, subagents, memories, apps, plugins | Off | Off |
 | Time limit | None in the adapter | None in the adapter. The run interrupts a call at its wall limit or `call_timeout` |
+| Step limit | None | `Request.steps`, set for workers. The adapter counts the recorded commands and file edits while the CLI runs |
 
 The `track` profile gives read access to `:minimal` and to the task's toolchain paths, write access to the workspace only, no network, and no access to `/tmp`. `CODEX_HOME` and the saved login sit beside the workspace, outside the profile, so agent commands cannot read them. The output schema sits there too. Project instruction files, rule files and bundled skills are not loaded.
 

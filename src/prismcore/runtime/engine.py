@@ -22,7 +22,7 @@ from ..config import Config
 from ..evaluation.evaluator import Evaluator, dedicated, journal
 from ..evaluation.scoring import Scorer
 from ..orchestration.planning import preview
-from ..providers.base import HELD, Reply, fault_of, unstarted
+from ..providers.base import ANSWERED, HELD, Reply, fault_of, unstarted
 from ..providers.scripted import Scripted
 from ..workers.protocol import text
 from ..workers.worker import TEMPLATES
@@ -42,6 +42,8 @@ METHODS = {
     "planning": "orchestration/planning.py",
     "protocol": "workers/protocol.py",
     "worker": "workers/worker.py",
+    "outline": "workers/outline.py",
+    "tune": "workers/tune.py",
     "provider": "providers/base.py",
     "scripted": "providers/scripted.py",
     "cli": "providers/cli.py",
@@ -370,7 +372,7 @@ class Run:
         held = effect.get("held")
         if not held and not effect.get("evaluation"):
             shutil.rmtree(self.home(call), ignore_errors=True)
-        if reply.fault in ("", "output"):
+        if reply.fault in ANSWERED:
             # The model answered. The provider works, and so does this track.
             self.outage_from = None
             self.setbacks.pop(actor, None)

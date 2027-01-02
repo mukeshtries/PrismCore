@@ -10,7 +10,9 @@
 | `orchestration.fork_flush` | The schedule of Fork-and-Flush, the paper's multi-agent control |
 | `orchestration.planning` | Call and cost estimates for `preview` |
 | `workers.protocol` | Structural validation of directions and decisions, and output schemas |
-| `workers.worker` | Builds each request: prompt and workspace files for directions, workers and receivers |
+| `workers.worker` | Builds each request: prompt and workspace files for directions, workers and receivers. Holds the step limit of a round |
+| `workers.outline` | Lists the parts of code files and their line numbers for the worker's prompt |
+| `workers.tune` | The tuning script that every worker finds in its workspace. It runs there alone |
 | `providers.base` | The `Request` and `Reply` contract, writing a workspace and collecting the artifact |
 | `providers.scripted` | Deterministic offline provider that edits the artifact file in a workspace |
 | `providers.cli` | What the agent CLI adapters share: one try per call, as one process tree |

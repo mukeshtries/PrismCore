@@ -18,6 +18,7 @@ from prismcore.providers.base import Request
 from prismcore.providers.claude import ANSWER, FOUND, KEY, TOKEN, TOOLS, Claude, classify, parse_stream
 from prismcore.providers.cli import LoginError
 from prismcore.runtime.engine import Run, audit
+from prismcore.workers.worker import STEP_LIMIT
 from prismtrace.serialization import encode
 from prismtrace.storage import Store
 from tests.support import PREFIX, PYTHON, live, nested_sandbox, offline
@@ -250,7 +251,7 @@ class RealClaude(unittest.TestCase):
         ][0]
 
     def work(self, payload):
-        """Every role's answer. A worker writes the same candidate each time."""
+        """Every role's answer. Each track writes one candidate of its own, or its offers would be repeats."""
         role = self.role(payload)
         if role == "directions":
             return self.respond(payload)
@@ -259,7 +260,8 @@ class RealClaude(unittest.TestCase):
             rows = [dict(slot=slot, action="ignore", reason="fit", note=None) for slot in slots]
             return [messages.finish(decisions=rows)]
         if not messages.results(payload):
-            return [messages.tool(1, "Bash", command="echo '[5,5,3]' > candidate.json")]
+            code = "[5,5,4]" if "array 2" in encode(payload["messages"]) else "[5,5,3]"
+            return [messages.tool(1, "Bash", command=f"echo '{code}' > candidate.json")]
         return [messages.finish(summary="moved", change="to the target")]
 
     def test_the_installed_cli_reports_each_login(self):
@@ -278,6 +280,18 @@ class RealClaude(unittest.TestCase):
                 else:
                     with provider.session(self.root, "root", False):
                         pass
+
+    def test_a_round_past_its_steps_is_cut_off(self):
+        def respond(payload):
+            done = len(messages.results(payload))
+            return self.work(payload) if not done else [messages.tool(done + 1, "Bash", command="echo again")]
+
+        with messages.serve(respond) as server:
+            cfg = Config.profile("solo", rounds=1, model=MODEL)
+            report = Run(self.root / "run", cfg, demo(), self.ready(server)).execute()
+        self.assertEqual((report["stop"], report["winner"]["artifact"]), ("rounds", "[5,5,3]\n"))
+        self.assertEqual(report["winner"]["summary"], f"stopped after {STEP_LIMIT} steps")
+        self.assertEqual(report, audit(self.root / "run"))
 
     def test_a_dropped_connection_is_retried_in_the_same_workspace(self):
         seen = []

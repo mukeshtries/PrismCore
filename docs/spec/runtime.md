@@ -4,7 +4,7 @@ Follows Polyphonic Agents (arXiv 2612.30761), Appendix A.2, A.4, A.6 and A.7. Wh
 
 ## Task
 
-A task supplies a public statement, the initial candidate, the candidate's artifact filename, an optional artifact size limit, public support files and which of them belong to the statement, a metric with min or max, training instances, optional held-out instances, a final scoring rule and its evaluator. Every limit that applies to a candidate comes from the task. The framework holds none.
+A task supplies a public statement, the initial candidate, the candidate's artifact filename, an optional artifact size limit, public support files and which of them belong to the statement, an optional command that scores a candidate inside a workspace, a metric with min or max, training instances, optional held-out instances, a final scoring rule and its evaluator. Every limit that applies to a candidate comes from the task. The framework holds none.
 
 A task file may reference other files and use `${NAME}` variables, so it can point at a local checkout without copying it. `PYTHON` and `PYTHON_PREFIX` default to the running interpreter.
 
@@ -40,6 +40,7 @@ An assignment may take several tries. The workspace belongs to the assignment: i
 | interrupted | The run stopped the call because it paused, or the run crashed | Held until resume |
 | request | Specific to this request: context length, an invalid request, a refusal or an incomplete response | Ends the assignment |
 | timeout | The call reached `call_timeout` | Ends the assignment |
+| steps | A worker began a step past its limit | Ends the assignment |
 | output | The turn finished, but its final message is missing or unusable | Ends the assignment |
 
 A held assignment does not advance the round, enter the track's history, or consume a pending combination or migration batch.
@@ -50,7 +51,7 @@ Ending an assignment depends on its role. A worker's edited artifact is scored. 
 
 - Count consecutive transient failures per call. The count comes from the log, so it survives a resume. An interruption neither adds to it nor clears it.
 - `call_failures` limits it. A call that reaches the limit ends its assignment if the provider works for others: another call has succeeded since this call began to fail, and no other call has begun to fail since the last success.
-- Otherwise nothing distinguishes the failure from an outage. Keep the assignment and keep retrying. When no call has succeeded for `outage` seconds, pause the run. Only a reply from the model counts as a success.
+- Otherwise nothing distinguishes the failure from an outage. Keep the assignment and keep retrying. When no call has succeeded for `outage` seconds, pause the run. Only a reply from the model counts as a success, also one that was cut off at its step limit.
 - After an assignment ends on a rejected request or on the limit, its track waits before its next call, with the same backoff. Such calls cost nothing, so without the wait a track could fail rounds without end. A timeout is charged and does not count toward an outage.
 
 Use one append-only ordered log per run. Store artifacts, prompts, workspace files, replies and feedback by content digest. Each call's start event records its prompt digest and its file manifest as a map from path to blob digest. Each reply records its tool events. Derive state from the log. Projection tables and checkpoints are disposable. Preserve random seeds and decision order.
