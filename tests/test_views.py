@@ -11,7 +11,7 @@ from prismcore.evaluation.task import Task, load
 from prismcore.orchestration.search import Candidate, Track, decide
 from prismcore.providers.scripted import Scripted
 from prismcore.runtime.engine import Run, audit
-from prismcore.workers.worker import STEPS, Context, Worker
+from prismcore.workers.worker import STEP_LIMIT, Context, Worker
 from prismtrace.serialization import parse
 from prismtrace.storage import Store
 from tests import EXAMPLES
@@ -180,13 +180,17 @@ class Views(unittest.TestCase):
                 self.assertIn(expected, prompt)
                 self.assertEqual("# Combination" in prompt, name == "combination")
                 self.assertNotRegex(prompt, r"\{\w*\}")
-                first = "Improve the candidate in `route.txt` with one idea and submit it for evaluation.\n"
-                self.assertTrue(prompt.startswith(first))
+                first = "Produce the best-scoring valid version of `route.txt` that you can. "
+                self.assertTrue(prompt.startswith(first + "For this task, lower scores are better.\n"))
+                # Only an assigned direction is explained.
+                self.assertEqual("This is your track's approach." in prompt, name != "no direction")
                 self.assertIn("the file may already hold its unfinished edits", prompt)
-                # One short round: a step count, one idea, one tuning script and a reason to stop early.
-                self.assertIn(f"You have {STEPS} steps.", prompt)
-                self.assertIn("Pick one idea", prompt)
-                self.assertIn("after three tries without a real gain", prompt)
+                # The real limits are stated. How many ideas, tries and tuning runs to make is not.
+                self.assertIn(f"stopped after {STEP_LIMIT} commands and file edits", prompt)
+                self.assertIn("must be correct under the task's rules", prompt)
+                self.assertNotRegex(
+                    prompt, r"(?i)one idea|tune (it|them) once|\b(two|three) tries|once and stop"
+                )
                 self.assertIn('add `--score "COMMAND"`', prompt)
                 self.assertIn("- `route.txt`: 2 lines", prompt)
                 self.assertEqual("- `reference/route.txt`: 2 lines" in prompt, name == "combination")
@@ -199,16 +203,17 @@ class Views(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "score"):
                 replace(routes(), score=score)
 
-    def test_the_receiver_prompt_limits_testing(self):
+    def test_the_receiver_prompt_informs_without_deciding(self):
         track = Track("1.1", way("1.1"), candidate("1.1", 50))
         batch = {"1.2": candidate("1.2", 40), "2.1": candidate("2.1", 60)}
         prompt = Context(routes()).receiver(track, batch, "min", {}).prompt
         self.assertIn("Slots: 1.2, 2.1\n", prompt)
         self.assertNotRegex(prompt, r"\{\w*\}")
-        self.assertIn("Read the records and the patches first.", prompt)
-        self.assertIn("do not run the task's checks or measure anything again", prompt)
-        self.assertIn("Do not edit or combine code yourself", prompt)
-        self.assertIn("Once you have one decision per slot, stop.", prompt)
+        self.assertIn("Starting candidate if combined: 1.2 OFFER, 2.1 OURS\n", prompt)
+        self.assertIn("lower scores are better", prompt)
+        self.assertIn("are final, so they need no new measurement", prompt)
+        self.assertIn("Nothing you edit here is kept.", prompt)
+        self.assertIn("At most one slot can be combined.", prompt)
         self.assertNotIn("You may run commands", prompt)
         self.assertNotIn("seen this candidate", prompt)
 

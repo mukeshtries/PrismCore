@@ -91,9 +91,9 @@ Every worker and every receiving orchestrator is an agent in a fresh private dir
 
 A receiver ignores an offer or combines it. An offer whose code its track has already seen never reaches it, and the report counts these as `repeated_offers`. At most half the tracks can build on the same original candidate. A track beyond that can still combine with it, but starts from its own best, and the report marks that decision `limited`.
 
-A worker round is short. The worker tries one idea and is told to finish in 15 steps, where a step is one command or one file edit. When it begins step 21 the call is stopped, and the file is scored as it is. Codex does not report the usage of a stopped call, so its charge is an estimate. The prompt lists the line numbers of each part of the code, so that the worker need not read whole files.
+A worker decides for itself what to try, how to test it and when its round is done. Only a runaway round is stopped: when a worker begins step 201, where a step is one command or one file edit, the call ends and the file is scored as it is. Codex does not report the usage of a stopped call, so its charge is an estimate. The prompt lists the line numbers of each part of the code, so that the worker need not read whole files.
 
-To tune a candidate, the worker runs `python3 context/tune.py width=4,8,16 bias=-2:2`. It tries the combinations of these values, up to 300 in at most 90 seconds, and writes the best into the candidate if it beats the current one. It needs a command that prints the score as its last line: the task's `score`, or one that the worker gives with `--score`.
+To tune a candidate, the worker can run `python3 context/tune.py width=4,8,16 bias=-2:2`. It tries the combinations of these values, up to 300 in at most 90 seconds, and writes the best into the candidate if it beats the current one. It needs a command that prints the score as its last line: the task's `score`, or one that the worker gives with `--score`.
 
 The worker edits the artifact file in place and ends with a short message holding a summary and the change. The file is read after the call ends and scored. A long or multi-line summary is normalized. A missing, unreadable or oversized artifact is recorded as a failed attempt with the exact reason, which the next round sees in `context/attempts.jsonl`.
 

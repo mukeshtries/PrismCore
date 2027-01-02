@@ -1,6 +1,6 @@
 # Search behavior
 
-Follows Polyphonic Agents (arXiv 2612.30761), Sections 4, B and D.1. Where this file and the paper disagree, the paper wins, except for the three departures that are marked as such: the short worker round, the decisions of a receiving orchestrator, and the adaptive method, which exchanges on progress instead of on a clock.
+Follows Polyphonic Agents (arXiv 2612.30761), Sections 4, B and D.1. Where this file and the paper disagree, the paper wins, except for the three departures that are marked as such: the step limit of a worker round, the decisions of a receiving orchestrator, and the adaptive method, which exchanges on progress instead of on a clock.
 
 ## Directions and tracks
 
@@ -15,7 +15,7 @@ A worker is an agent in a private workspace, never a text completion.
 
 1. Choose the starting candidate. Ordinarily choose among the local best-scoring candidates. Use the best with stable first-seen ties as a deterministic default. A pending combination overrides this choice once.
 2. Build the workspace: the starting candidate at the task's artifact filename, the evaluation feedback of that candidate, the task's public support files, and every earlier attempt of this track, one line each with score, status, summary and change. A combination adds exactly one reference candidate, its record, the integration note and the owner of each of the two candidates. A worker never sees another track's direction. The prompt carries the public task, the fixed direction and the isolation instruction. Use a fresh agent invocation.
-3. The worker edits the artifact file in place. Its instruction is the paper's, limited to one short round: try one idea, read only the parts it touches, tune it once with the ready-made script, and stop after three tries without a real gain. This departs from the paper, which leaves all of that to the worker. A round is told to finish in 15 steps, where a step is one command or one file edit, and the provider cuts it off when it begins step 21. The file is then scored as it is. There is no setting for this and no other kind of round. A worker whose round was cut off by a failure is told that the file may already hold its unfinished edits. After it exits, read that file and submit it to the task evaluator. Its final message carries only a summary and the change. Record the attempt, score, instance feedback, summary, last change, parent, reference if any, and local and global improvement separately. A cache hit still records an attempt. Preserve useful feedback about failures for the next round.
+3. The worker edits the artifact file in place. As in the paper, the worker decides what to try, how to test it and when to stop. The prompt gives it the objective, the evidence and the real limits, and prescribes no number of ideas, tries or tuning runs. It departs from the paper in one point: the provider cuts off a runaway round when it begins step 201, where a step is one command or one file edit. The file is then scored as it is. There is no setting for this and no other kind of round. A worker whose round was cut off by a failure is told that the file may already hold its unfinished edits. After it exits, read that file and submit it to the task evaluator. Its final message carries only a summary and the change. Record the attempt, score, instance feedback, summary, last change, parent, reference if any, and local and global improvement separately. A cache hit still records an attempt. Preserve useful feedback about failures for the next round.
 4. Continue independently. A worse proposal cannot erase a better local candidate. Never attribute an imported score to new worker effort. No model call is needed to select the best.
 
 ## Progress instead of a clock
@@ -57,7 +57,7 @@ For the paper's method. Use cumulative shared token usage, including all orchest
 
 Return exactly one action per slot. Validate the whole batch before mutating anything. At most one combination.
 
-A receiving orchestrator may only ignore or combine. This departs from the paper, whose receivers may also adopt, and it holds for every method and profile. The prompt asks three questions about each offer: is it new to the track, does it relieve a problem the track still has, and does it fit the track's direction. Three yes answers make it worth a combination, and any no means ignore, with the reason. Neither action is the default.
+A receiving orchestrator may only ignore or combine. This departs from the paper, whose receivers may also adopt, and it holds for every method and profile. The prompt states the goal, the two actions and the evidence, and leaves the judgment to the orchestrator. Every decision carries its reason. Neither action is the default.
 
 | Action | Effect |
 |---|---|
@@ -110,7 +110,7 @@ The paper is silent on these. Each takes the simplest option.
 | Combinations file | `context/combined.jsonl`, for a receiver only. One JSON object per earlier combination of its track, oldest first: the integration note, the score of the starting candidate, the score and status of the result, and whether it improved on the start. Empty before the first one. |
 | Feedback file | `context/feedback.json` with the starting candidate's score, status and per-instance feedback. |
 | Integration note | Written to `reference/note.md` and repeated in the prompt, because the paper passes it through the instruction. The receiver is told to call the two candidates OURS and OFFER, and the worker's prompt says which file is which. |
-| Steps of a round | `STEPS` and `STEP_LIMIT` in `workers/worker.py`, for workers only. The gap between them lets a round that runs a little over end with its summary and its reported usage. Each try of a call counts from zero, because each is a fresh agent. The adaptive method may continue an edited round that was cut off, as it does after a timeout. |
+| Steps of a round | `STEP_LIMIT` in `workers/worker.py`, for workers only. It is a guard against a runaway round, set far above the 61 steps of the longest recorded round that had no limit, and the prompt states it. Each try of a call counts from zero, because each is a fresh agent. The adaptive method may continue an edited round that was cut off, as it does after a timeout. |
 | Tuning script | `context/tune.py`, the same file for every task, with the artifact, the metric and the task's scoring command in `context/tune.json`. It tries combinations of plain values in the candidate on copies of the workspace and keeps the best. It makes no model call, and its scores are the agent's own: only the evaluator's count. |
 | Outline | The worker's prompt lists the length of each code file and the line numbers of its parts. Code makes it from the files alone. |
 | Solo track | No direction. The prompt says so and the task statement stands alone. |

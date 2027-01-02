@@ -37,11 +37,9 @@ ANALYSIS = "context/analysis.md"
 LIMITS = "context/task_limits.json"
 TUNER, TUNING = "context/tune.py", "context/tune.json"
 TUNE = (files("prismcore") / "workers" / "tune.py").read_text()
-# A worker is told to finish its round in this many steps. A step is one command or one file edit.
-STEPS = 15
-# The provider cuts a round off when it goes on past this many. The room between the two lets a round that
-# runs a little over end by itself, with its summary and its reported usage.
-STEP_LIMIT = 20
+# The provider cuts a worker's round off when it goes on past this many steps. A step is one command or one
+# file edit. This only stops a runaway round: the longest recorded round without a limit took 61.
+STEP_LIMIT = 200
 TEMPLATE = dict(
     root="split",
     group="split",
@@ -57,6 +55,11 @@ FIELDS = dict(
     idea=("id", "author", "score", "gain", "cost", "summary", "change"),
     redirect=("id", "score", "status", "summary", "change", "author", "direction", "slot"),
 )
+# What a worker is told about its direction, when it has one.
+ASSIGNED = (
+    "This is your track's approach. Other tracks explore different ones. How you pursue it is up to you, and "
+    "if the evidence contradicts a part of it, depart from that part and say why in your final message."
+)
 OWNERS = {OURS: "your track's best candidate", OFFER: "the candidate offered to your track"}
 
 
@@ -64,6 +67,10 @@ def describe(direction):
     if not direction:
         return "None. The task statement is your only instruction."
     return "\n".join(f"- {name.capitalize()}: {direction[name]}" for name in DIRECTION)
+
+
+def goal(metric):
+    return "lower scores are better" if metric == "min" else "higher scores are better"
 
 
 def record(role, candidate, **extra):
@@ -107,7 +114,7 @@ class Context:
         else:
             public += "".join(inline(name, task.support[name]) for name in task.statement or ())
         prompt = TEMPLATES[TEMPLATE[role]].format(
-            artifact=task.artifact, public_task=public, workspace=workspace, steps=STEPS, **fields
+            artifact=task.artifact, public_task=public, workspace=workspace, steps=STEP_LIMIT, **fields
         )
         if agent:
             prompt += TEMPLATES["isolation"]
@@ -130,7 +137,7 @@ class Context:
             self.task.artifact: self.task.initial,
             LIMITS: encode(limits or {}),
         }
-        return self.request("recon", "recon", 0, contents)
+        return self.request("recon", "recon", 0, contents, metric=goal(self.task.metric))
 
     def split(self, role, actor, count, direction=None, analysis=None):
         parent = f"\n# Parent direction\n\n{describe(direction)}\n" if direction else ""
@@ -149,7 +156,7 @@ class Context:
         workspace = ""
         if analysis:
             contents[ANALYSIS] = analysis
-            workspace += f"- `{ANALYSIS}`: technical bottleneck analysis of the task. Read only.\n"
+            workspace += f"- `{ANALYSIS}`: an analysis of the task, written before the search began.\n"
         for slot, candidate in frontier.items():
             contents[f"frontier/{slot}/{name}"] = candidate.artifact
             contents[f"frontier/{slot}/record.json"] = record(role, candidate, slot=slot)
@@ -167,7 +174,7 @@ class Context:
                 if other is not track
             )
             or "None. This is the only track.",
-            metric="lower scores are better" if metric == "min" else "higher scores are better",
+            metric=goal(metric),
             direction=describe(track.direction),
         )
 
@@ -183,7 +190,7 @@ class Context:
         workspace = ""
         if analysis:
             contents[ANALYSIS] = analysis
-            workspace += f"- `{ANALYSIS}`: technical bottleneck analysis of the task. Read only.\n"
+            workspace += f"- `{ANALYSIS}`: an analysis of the task, written before the search began.\n"
         for slot, offer in batch.items():
             contents[f"offers/{slot}/{name}"] = offer.artifact
             contents[f"offers/{slot}/record.json"] = record(role, offer, slot=slot)
@@ -201,7 +208,7 @@ class Context:
             workspace=workspace,
             slots=", ".join(batch),
             starts=", ".join(f"{slot} {start}" for slot, start in starts.items()),
-            metric="lower scores are better" if metric == "min" else "higher scores are better",
+            metric=goal(metric),
             direction=describe(track.direction),
         )
 
@@ -234,7 +241,7 @@ class Context:
         workspace = combination = branch_context = ""
         if adaptive and analysis:
             contents[ANALYSIS] = analysis
-            workspace += f"- `{ANALYSIS}`: technical bottleneck analysis of the task. Read only.\n"
+            workspace += f"- `{ANALYSIS}`: an analysis of the task, written before the search began.\n"
         if adaptive and last_attempt is not None and last_attempt.id != parent.id:
             if last_attempt.artifact:
                 contents[f"context/last_attempt/{name}"] = last_attempt.artifact
@@ -242,22 +249,23 @@ class Context:
             if last_diff:
                 contents["context/last_attempt/diff.patch"] = last_diff
             workspace += (
-                f"- `context/last_attempt/`: temporary memory of your immediate previous attempt "
-                f"(`{last_attempt.id}`, score={last_attempt.score}, status={last_attempt.status}). Read only.\n"
+                f"- `context/last_attempt/`: the track's previous attempt, which is not the one you start from "
+                f"(`{last_attempt.id}`, score={last_attempt.score}, status={last_attempt.status}).\n"
             )
         if adaptive and branch is not None and track_best is not None:
             contents[f"context/track_best/{name}"] = track_best.artifact
             contents["context/track_best/record.json"] = record(role, track_best)
             workspace += (
                 f"- `context/track_best/{name}` and `context/track_best/record.json`: your track's current "
-                f"best candidate (`{track_best.id}`, score={track_best.score}). Read only.\n"
+                f"best candidate (`{track_best.id}`, score={track_best.score}).\n"
             )
             label = "combination" if branch.kind == "combine" else "speculative rewrite"
             branch_context = (
                 f"\n# Active Branch\n\nYou are continuing an in-progress {label} (`{parent.id}`, "
-                f"score={parent.score}, status={parent.status}) with {branch.remaining} grace round(s) "
-                f"remaining to beat your track's best (`{track_best.id}`, score={track_best.score}). "
-                f"Finish debugging, stabilizing, or tuning this branch rather than discarding it prematurely.\n"
+                f"score={parent.score}, status={parent.status}). It has not beaten your track's best "
+                f"(`{track_best.id}`, score={track_best.score}) yet. Counting this round, it has "
+                f"{branch.remaining} round(s) left to do so before the track returns to its best. Judge for "
+                f"yourself whether to carry it on, change it or go back to the best.\n"
             )
         if reference:
             start, other = owners
@@ -266,19 +274,20 @@ class Context:
             contents["reference/note.md"] = note
             workspace += (
                 f"- `reference/{name}`, `reference/record.json` and `reference/note.md`: the other "
-                "candidate of this round's combination, its record, and what to integrate. Read only.\n"
+                "candidate of this round's combination, its record, and the note that comes with them.\n"
             )
             if patch:
                 contents[f"reference/{PATCH}"] = patch
                 workspace += (
-                    f"- `reference/{PATCH}`: the exact change that brought its idea into {other}. The idea "
-                    "is this change, not everything else in that file. Read only.\n"
+                    f"- `reference/{PATCH}`: the exact change that the round behind {other} made to the candidate "
+                    "it started from.\n"
                 )
             combination = (
-                "\n# Combination\n\nThis round combines two candidates:\n\n"
+                "\n# Combination\n\nThis round has two candidates to draw on. Aim for one that beats both:\n\n"
                 f"- `{name}` is {start}, {OWNERS[start]}. Edit this file.\n"
-                f"- `reference/{name}` is {other}, {OWNERS[other]}. Only read it.\n\n"
-                f"Your track's orchestrator wrote what to integrate, using the same names:\n\n{note}\n"
+                f"- `reference/{name}` is {other}, {OWNERS[other]}. It is for reading.\n\n"
+                "This note comes with them. Nobody has tested what it suggests, and how to use it is your "
+                f"decision:\n\n{note}\n"
             )
         code = {name: parent.artifact}
         if reference:
@@ -297,7 +306,8 @@ class Context:
             name,
             workspace,
             steps=STEP_LIMIT,
-            direction=describe(track.direction),
+            metric=goal(self.task.metric),
+            direction=describe(track.direction) + (f"\n\n{ASSIGNED}" if track.direction else ""),
             combination=combination,
             branch_context=branch_context,
             # Sorted, because a replayed task lists its files in the order of the log.

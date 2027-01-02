@@ -192,8 +192,7 @@ class Exchanges(unittest.TestCase):
             self.assertEqual((row["note"], row["improved"]), ("use the other approach", True))
             self.assertEqual(row["start_score"] - row["score"], 2)
         for prompt in (call["prompt"] for call in calls.values()):
-            self.assertIn("Answer three questions for each offer", prompt)
-            self.assertIn("Neither action is the normal one", prompt)
+            self.assertIn("How you weigh the offers is your judgment.", prompt)
             self.assertNotRegex(prompt, r"\{\w*\}")
 
     def test_a_paused_run_decides_the_same(self):

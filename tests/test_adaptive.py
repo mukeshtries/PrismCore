@@ -305,7 +305,7 @@ class AdaptiveRuns(unittest.TestCase):
     def test_combine_grace_and_adaptive_receiver_prompt(self):
         def script(req, work, cancel):
             if req.role == "receiver":
-                self.assertIn("mechanism", req.prompt.lower())
+                self.assertIn("How you weigh the offers is your judgment.", req.prompt)
                 slots = sorted(
                     p.split("/")[1]
                     for p in req.files

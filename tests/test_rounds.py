@@ -18,7 +18,7 @@ from prismcore.providers.cursor import Cursor
 from prismcore.providers.scripted import Scripted
 from prismcore.runtime.engine import METHODS, Run, audit
 from prismcore.workers.outline import outline
-from prismcore.workers.worker import STEP_LIMIT, STEPS, TUNE, TUNER, TUNING, Context
+from prismcore.workers.worker import STEP_LIMIT, TUNE, TUNER, TUNING, Context
 from prismtrace.storage import Store
 from tests import EXAMPLES
 from tests.support import PYTHON, edit, live, stub, workspaces
@@ -115,7 +115,6 @@ class Steps(Temporary):
         self.assertEqual(context.worker(track, track.best).steps, STEP_LIMIT)
         self.assertIsNone(context.receiver(track, {"2": track.best}, "min", {}).steps)
         self.assertIsNone(context.split("root", "root", 2).steps)
-        self.assertLess(STEPS, STEP_LIMIT)
 
     def test_the_adaptive_method_continues_a_round_that_was_cut_off(self):
         def script(req, work, cancel):
