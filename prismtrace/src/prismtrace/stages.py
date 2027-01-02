@@ -189,6 +189,7 @@ class Log:
         self.uses = Counter()  # Per track and parent: the assignments so far.
         self.seen = {}  # Per artifact: the first candidate that had it.
         self.offers, self.exchanges, self.unserved = {}, [], []
+        self.triggers = {}  # Per exchange: the weak round or breakthrough that caused it, if one did.
         self.dropped = 0  # Offers the run left out because the track had seen them.
         self.offered = {track: set() for track in self.paths}  # The artifacts each track was offered.
         self.snapshots, self.evaluations, self.charges, self.finals = [], [], [], []
@@ -389,6 +390,7 @@ class Log:
 
     def cross(self, triggered, call):
         for event in triggered:
+            self.triggers[event["time"]] = event.get("trigger")
             for track, batch in event["batches"].items():
                 self.offers[track, event["time"]] = batch
             self.dropped += sum(map(len, event.get("repeated", {}).values()))
@@ -539,6 +541,7 @@ class Log:
                     call=call["call"],
                     tokens=self.tokens,
                     milestone=time,
+                    trigger=self.triggers.get(time),
                     slot=slot,
                     status=status,
                     action=actions.get(slot),
@@ -596,6 +599,9 @@ class Log:
                 failure_detail=detail,
                 score=row["score"],
                 score_change=change,
+                gain=row.get("gain"),
+                cost=row.get("cost"),
+                progress=row.get("progress"),
                 improved_parent=improved_parent,
                 improved_track=row["local"],
                 improved_run=row["global"],
@@ -882,6 +888,7 @@ def summarize(run):
         )
 
     outcomes = dict(Counter(row["outcome"] for row in log.attempts))
+    progress = dict(Counter(row["progress"] for row in log.attempts if row["progress"]))
     recent_failures, seen_details = [], set()
     for row in reversed(log.attempts):
         if row["status"] == "ok" and row["failure_detail"] is None:
@@ -934,6 +941,7 @@ def summarize(run):
         unserved=len(ex["unserved"]),
         repeated_offers=sum(bool(row["offered_before"]) for row in ex_rows),
         dropped_offers=ex.get("dropped", 0),
+        triggers=dict(Counter(row["trigger"] for row in ex_rows if row["trigger"])),
         actions=actions,
         combines=dict(
             total=len(combines),
@@ -981,6 +989,7 @@ def summarize(run):
         roles=roles,
         tracks=tracks,
         outcomes=outcomes,
+        progress=progress,
         recent_failures=recent_failures,
         recent_failed_commands=failed_cmds,
         diversity=diversity,
@@ -1012,6 +1021,8 @@ def format_summary(data):
     if data["outcomes"]:
         parts = [f"{k}={v}" for k, v in sorted(data["outcomes"].items())]
         lines.append("Outcomes: " + ", ".join(parts))
+    if data["progress"]:
+        lines.append("Progress: " + ", ".join(f"{k}={v}" for k, v in sorted(data["progress"].items())))
     if data["tracks"]:
         lines.append("Tracks:")
         for row in data["tracks"]:
@@ -1045,6 +1056,7 @@ def format_summary(data):
         lines.append(
             f"Exchanges: slots={ex['slots']} unserved={ex['unserved']} repeated={ex['repeated_offers']} "
             f"dropped={ex['dropped_offers']} "
+            f"{'triggers=' + str(ex['triggers']) + ' ' if ex['triggers'] else ''}"
             f"actions={ex['actions']} | combines={cb['total']} "
             f"(track_gains={cb['improved_track']}, retained>=3={cb['retained_material']}) | "
             f"receivers={rv['calls']} (inspected_code={inspected})"

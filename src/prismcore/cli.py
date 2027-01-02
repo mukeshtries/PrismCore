@@ -7,7 +7,7 @@ from pathlib import Path
 from prismtrace.serialization import encode, parse
 from prismtrace.storage import Store
 
-from .config import EXCHANGES, HARNESSES, ORCHESTRATIONS, PROFILES, Config
+from .config import EXCHANGES, HARNESSES, ORCHESTRATIONS, PROFILES, SCHEDULES, Config
 from .evaluation.external import External
 from .evaluation.task import demo, load
 from .orchestration.planning import preview
@@ -60,7 +60,7 @@ def parser():
         if name == "resume":
             cmd.add_argument("--approve", help="record explicit approval for identity changes")
         if name in ("run", "preview", "fork", "resume"):
-            cmd.add_argument("--schedule", choices=["tokens", "rounds", "off"])
+            cmd.add_argument("--schedule", choices=SCHEDULES)
             cmd.add_argument(
                 "--exchange", choices=EXCHANGES, help="who decides on offers: orchestrators or a rule"
             )
@@ -81,11 +81,10 @@ def parser():
                 "speculative_grace",
                 "combine_grace",
                 "stall_rounds",
-                "redirect_cooldown",
                 "max_redirects",
             ):
                 cmd.add_argument("--" + key.replace("_", "-"), type=int)
-            for key in ("explore_weight", "reward_decay", "speculative_edit_ratio", "stall_factor"):
+            for key in ("explore_weight", "reward_decay", "speculative_edit_ratio", "worth"):
                 cmd.add_argument("--" + key.replace("_", "-"), type=float)
             cmd.add_argument(
                 "--prices", type=parse, help="JSON per-token input, cached_input and output prices"

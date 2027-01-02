@@ -9,7 +9,6 @@ from prismcore.config import Config
 from prismcore.orchestration.adaptive import (
     AdaptivePolicy,
     changed_line_ratio,
-    normalized_reward,
     unified_diff_text,
 )
 from prismcore.orchestration.planning import preview
@@ -40,6 +39,12 @@ def make_candidate(cid, score, code=None, status="ok", author="1", parent=None, 
     )
 
 
+def attempt(policy, track, candidate, parent, reference=None, local=False):
+    """One round, measured from the track's best."""
+    base = track.best if track.best is not candidate else parent
+    return policy.record_attempt(track, candidate, parent, reference, base, 100, local, local)
+
+
 def adaptive_cfg(**overrides):
     defaults = dict(
         method="adaptive",
@@ -59,8 +64,7 @@ class PolicyUnit(unittest.TestCase):
         cfg = Config.profile("adaptive", tokens=5000)
         self.assertEqual(cfg.method, "adaptive")
         self.assertTrue(cfg.recon)
-        self.assertIsNone(cfg.stall_rounds)
-        self.assertIsNone(cfg.redirect_cooldown)
+        self.assertEqual((cfg.schedule, cfg.worth, cfg.stall_rounds), ("progress", 4, 2))
 
         live_bounds = dict(
             tokens=1000,
@@ -87,21 +91,17 @@ class PolicyUnit(unittest.TestCase):
             dict(speculative_edit_ratio=-0.1),
             dict(speculative_edit_ratio=1.1),
             dict(stall_rounds=0),
-            dict(stall_factor=0.0),
-            dict(redirect_cooldown=0),
+            dict(worth=0.5),
+            dict(stall_rounds=None),
+            # The adaptive method has no clock.
+            dict(schedule="tokens"),
+            dict(schedule="rounds"),
+            dict(schedule="progress", levels={1: [1]}),
+            dict(method="polyphonic", schedule="progress"),
             dict(max_redirects=-1),
         ):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 adaptive_cfg(**bad)
-
-    def test_normalized_reward_is_scale_invariant_for_min_and_max(self):
-        self.assertAlmostEqual(normalized_reward("min", 100.0, 50.0, "ok"), 0.75)
-        self.assertAlmostEqual(normalized_reward("min", 1000.0, 500.0, "ok"), 0.75)
-        self.assertAlmostEqual(normalized_reward("min", 100.0, 120.0, "ok"), 0.0)
-        self.assertAlmostEqual(normalized_reward("min", 0.0, -5.0, "ok"), 1.0)
-        self.assertAlmostEqual(normalized_reward("max", 100.0, 150.0, "ok"), 0.75)
-        self.assertAlmostEqual(normalized_reward("max", 100.0, 80.0, "ok"), 0.0)
-        self.assertEqual(normalized_reward("min", 100.0, None, "runtime_error"), 0.0)
 
     def test_diff_and_edit_ratio_helpers(self):
         old = "a\nb\nc\nd\n"
@@ -122,37 +122,14 @@ class PolicyUnit(unittest.TestCase):
         # Give track 1 one strong improvement; track 2 has round==0 so UCB infinity explores track 2 first.
         c1 = make_candidate("1:1", 50.0, author="1", parent="initial")
         t1.record(c1, "min")
-        policy.record_attempt(t1, c1, make_candidate("initial", 100.0), None, local_gain=True)
+        attempt(policy, t1, c1, make_candidate("initial", 100.0), local=True)
         self.assertEqual([t.name for t in policy.order([t1, t2], tracks)], ["2", "1"])
 
         # Track 2 fails to improve on its pull; now track 1 has higher UCB priority.
         c2 = make_candidate("2:1", 100.0, author="2", parent="initial")
         t2.record(c2, "min")
-        policy.record_attempt(t2, c2, make_candidate("initial", 100.0), None, local_gain=False)
+        attempt(policy, t2, c2, make_candidate("initial", 100.0))
         self.assertEqual([t.name for t in policy.order([t1, t2], tracks)], ["1", "2"])
-
-    def test_dynamic_stall_threshold_and_cooldown_adapt_to_cadence(self):
-        cfg = adaptive_cfg(stall_rounds=None, redirect_cooldown=None, stall_factor=2.0)
-        policy = AdaptivePolicy(cfg, "min")
-        # Before observations, cadence defaults to 1.0 -> ceil(2.0 * 1.0) = 2, cooldown = 1.
-        self.assertEqual(policy.stall_threshold(), 2)
-        self.assertEqual(policy.cooldown_rounds(), 1)
-
-        # Fast cadence (improvements every 1 round): stall_threshold=2, cooldown=1.
-        policy.intervals = [1, 1, 1]
-        self.assertEqual(policy.stall_threshold(), 2)
-        self.assertEqual(policy.cooldown_rounds(), 1)
-
-        # Slow cadence (improvements every 3 rounds): stall_threshold scales to 6, cooldown to 3.
-        policy.intervals = [3, 3, 3]
-        self.assertEqual(policy.stall_threshold(), 6)
-        self.assertEqual(policy.cooldown_rounds(), 3)
-
-        # Explicit overrides take precedence.
-        override = AdaptivePolicy(adaptive_cfg(stall_rounds=5, redirect_cooldown=4), "min")
-        override.intervals = [1, 1, 1]
-        self.assertEqual(override.stall_threshold(), 5)
-        self.assertEqual(override.cooldown_rounds(), 4)
 
     def test_speculative_and_combine_grace_and_single_round_memory(self):
         cfg = adaptive_cfg(speculative_grace=2, combine_grace=1, speculative_edit_ratio=0.5)
@@ -163,7 +140,7 @@ class PolicyUnit(unittest.TestCase):
         # Round 1: large rewrite fails evaluation -> triggers speculative grace (2 rounds).
         draft1 = make_candidate("1:1", None, code="999\nx\ny\nz\n", status="runtime_error", parent="initial")
         track.record(draft1, "min")
-        policy.record_attempt(track, draft1, base, None, local_gain=False)
+        attempt(policy, track, draft1, base)
         self.assertTrue(policy.in_speculative("1"))
         self.assertEqual(policy.select(track)[0].id, "1:1")
         self.assertEqual(policy.last_attempt["1"].id, "1:1")
@@ -171,7 +148,7 @@ class PolicyUnit(unittest.TestCase):
         # Round 2: still fails -> grace decrements to 1, parent advances to 1:2, memory rotates to 1:2 only.
         draft2 = make_candidate("1:2", None, code="999\nx\ny\nw\n", status="runtime_error", parent="1:1")
         track.record(draft2, "min")
-        policy.record_attempt(track, draft2, draft1, None, local_gain=False)
+        attempt(policy, track, draft2, draft1)
         self.assertTrue(policy.in_speculative("1"))
         self.assertEqual(policy.last_attempt["1"].id, "1:2")
         self.assertEqual(policy.select(track)[0].id, "1:2")
@@ -179,7 +156,7 @@ class PolicyUnit(unittest.TestCase):
         # Round 3: still fails -> grace expires, reverts to track.best ("initial").
         draft3 = make_candidate("1:3", None, code="999\nx\ny\nq\n", status="runtime_error", parent="1:2")
         track.record(draft3, "min")
-        policy.record_attempt(track, draft3, draft2, None, local_gain=False)
+        attempt(policy, track, draft3, draft2)
         self.assertFalse(policy.in_speculative("1"))
         self.assertEqual(policy.select(track)[0].id, "initial")
 
@@ -187,7 +164,7 @@ class PolicyUnit(unittest.TestCase):
         ref = make_candidate("2:1", 80.0, code="80\nr\n")
         comb = make_candidate("1:4", 110.0, code="110\nm\n", parent="initial", ref="2:1")
         track.record(comb, "min")
-        policy.record_attempt(track, comb, base, ref, local_gain=False)
+        attempt(policy, track, comb, base, ref)
         self.assertTrue(policy.in_speculative("1"))
         self.assertEqual(policy.speculative["1"].kind, "combine")
         self.assertEqual(policy.select(track)[0].id, "1:4")
@@ -200,9 +177,12 @@ class PolicyUnit(unittest.TestCase):
             "3": Track("3", {}, make_candidate("3:1", 50.0, code="50\nshared\n")),
             "4": Track("4", {}, make_candidate("4:1", 70.0, code="70\nother\n")),
         }
-        slots = policy.frontier(tracks, exclude="1")
+        slots = policy.frontier(tracks["1"], tracks)
         self.assertEqual(list(slots.keys()), ["2", "4"])
         self.assertEqual([c.score for c in slots.values()], [50.0, 70.0])
+        # A track is only sent to a candidate that beats its own.
+        self.assertEqual(list(policy.frontier(tracks["4"], tracks)), ["2"])
+        self.assertEqual(policy.frontier(tracks["2"], tracks), {})
 
 
 class AdaptiveRuns(unittest.TestCase):
@@ -238,8 +218,7 @@ class AdaptiveRuns(unittest.TestCase):
             k=2,
             depth=1,
             rounds=4,
-            schedule="rounds",
-            levels={1: [1]},
+            schedule="progress",
             speculative_grace=0,
             combine_grace=0,
         )
@@ -352,10 +331,13 @@ class AdaptiveRuns(unittest.TestCase):
                 if req.actor == "2":
                     val = float((work / req.artifact).read_text().splitlines()[0])
                     return edit(req, work, f"{val - 20}\nfrom-2:{req.round}\n")
-                # Track 1: round 2 is the combine attempt (temporarily regresses), round 3 gets combine grace!
-                if req.round == 2:
+                # Track 1 gets nowhere in rounds 2 and 3, so it sees the idea of track 2. Round 4 is the
+                # combine attempt (temporarily regresses) and round 5 gets combine grace!
+                if req.round in (2, 3):
+                    return edit(req, work, f"90\nno-gain {req.round}\n")
+                if req.round == 4:
                     return edit(req, work, "95\npartial-combine\n")
-                if req.round == 3:
+                if req.round == 5:
                     self.assertIn("# Active Branch", req.prompt)
                     self.assertIn("combination", req.prompt)
                     return edit(req, work, "55\nfinished-combine\n")
@@ -365,20 +347,20 @@ class AdaptiveRuns(unittest.TestCase):
         cfg = adaptive_cfg(
             k=2,
             depth=1,
-            rounds=3,
+            rounds=5,
             recon=False,
-            schedule="rounds",
-            levels={1: [1]},
+            max_redirects=0,
+            schedule="progress",
             combine_grace=1,
             speculative_grace=0,
         )
         path, report = self.run_adaptive(cfg, script=script)
         t1_rows = [r for r in load(path)["worker_rounds"]["records"] if r["track"] == "1"]
-        # Each of two tracks keeps its own family, so round 2 starts from 1:1 with the stronger 2:1 as its
-        # reference (1:2=95). Round 3 refines 1:2 through the combine grace and reaches 55.
-        self.assertEqual((t1_rows[1]["parent"], t1_rows[1]["reference"]), ("1:1", "2:1"))
-        self.assertEqual(t1_rows[2]["parent"], "1:2")
-        self.assertEqual(t1_rows[2]["score"], 55.0)
+        # Each of two tracks keeps its own family, so round 4 starts from 1:1 with the stronger 2:2 as its
+        # reference (1:4=95). Round 5 refines 1:4 through the combine grace and reaches 55.
+        self.assertEqual((t1_rows[3]["parent"], t1_rows[3]["reference"]), ("1:1", "2:2"))
+        self.assertEqual(t1_rows[4]["parent"], "1:4")
+        self.assertEqual(t1_rows[4]["score"], 55.0)
 
     def test_dynamic_redirection_respawns_stalled_track_from_frontier_and_traces(self):
         def script(req, work, cancel):
@@ -415,7 +397,6 @@ class AdaptiveRuns(unittest.TestCase):
             recon=True,
             schedule="off",
             stall_rounds=3,
-            redirect_cooldown=3,
             max_redirects=1,
             speculative_grace=0,
         )
@@ -514,8 +495,8 @@ class AdaptiveRuns(unittest.TestCase):
                 "100000",
                 "--explore-weight",
                 "0.7",
-                "--stall-factor",
-                "1.8",
+                "--worth",
+                "3.5",
                 "--max-redirects",
                 "1",
             ]

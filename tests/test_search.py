@@ -91,7 +91,7 @@ class Exchange(unittest.TestCase):
 
     def test_duplicate_payload_ties_and_missing_slots(self):
         batch = {k: candidate(k, v, "same") for k, v in (("x", 104), ("y", 104))}
-        request = Context(demo()).receiver(self.target, batch, "min")
+        request = Context(demo()).receiver(self.target, batch, "min", {})
         self.assertTrue(request.agent)
         self.assertIsNone(request.artifact)
         self.assertEqual(

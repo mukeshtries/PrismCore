@@ -13,11 +13,13 @@ DEMO = dict(rounds=3, tokens=10_000, evaluations=10_000, ordered=True)
 ORCHESTRATIONS = ("polyphonic", "fork-flush", "adaptive")
 # Who decides on an offer: each track's orchestrator, or one of the paper's two rules without one.
 EXCHANGES = ("orchestrator", "score", "combine")
+# When tracks exchange: at shares of the token budget, at round counts, or when a round shows the need.
+SCHEDULES = ("tokens", "rounds", "progress", "off")
 HARNESSES = ("codex", "claude", "cursor")
 PROFILES = {
     "reference": dict(wall=DAY),
     "custom": dict(wall=DAY),
-    "adaptive": dict(method="adaptive", recon=True, wall=DAY),
+    "adaptive": dict(method="adaptive", recon=True, schedule="progress", wall=DAY),
     "solo": dict(k=1, depth=0, schedule="off"),
     "fork-flush": dict(method="fork-flush", k=4, depth=1, directions=False, schedule="off", wall=DAY),
     "offline": DEMO,
@@ -55,9 +57,8 @@ class Config:
     speculative_grace: int = 2
     combine_grace: int = 1
     speculative_edit_ratio: float = 0.15
-    stall_rounds: int | None = None
-    stall_factor: float = 2.0
-    redirect_cooldown: int | None = None
+    worth: float = 4.0
+    stall_rounds: int = 2
     max_redirects: int | None = None
     harness: str = "codex"
     effort: str = "high"
@@ -107,8 +108,8 @@ class Config:
                 raise ValueError(f"{name} must be a nonnegative integer")
         if (self.depth == 0) != (self.k == 1):
             raise ValueError("solo requires K=1 and depth=0, trees require K>=2")
-        if self.schedule not in ("tokens", "rounds", "off"):
-            raise ValueError("schedule must be tokens, rounds or off")
+        if self.schedule not in SCHEDULES:
+            raise ValueError(f"schedule must be one of {', '.join(SCHEDULES)}")
         if (
             self.effort not in ("low", "medium", "high", "xhigh")
             or not isinstance(self.model, str)
@@ -136,17 +137,19 @@ class Config:
             and 0 <= self.speculative_edit_ratio <= 1
         ):
             raise ValueError("speculative_edit_ratio must be in [0, 1]")
-        if not positive(self.stall_factor, integer=False):
-            raise ValueError("stall_factor must be a positive number")
-        for name in ("stall_rounds", "redirect_cooldown"):
-            value = getattr(self, name)
-            if value is not None and not positive(value):
-                raise ValueError(f"{name} must be a positive integer or unset")
+        if not positive(self.worth, integer=False) or self.worth < 1:
+            raise ValueError("worth must be a number of at least 1")
+        if not positive(self.stall_rounds):
+            raise ValueError("stall_rounds must be a positive integer")
         if self.max_redirects is not None and not nonnegative(self.max_redirects):
             raise ValueError("max_redirects must be a nonnegative integer or unset")
         for name, known in (("method", ORCHESTRATIONS), ("exchange", EXCHANGES), ("harness", HARNESSES)):
             if getattr(self, name) not in known:
                 raise ValueError(f"{name} must be one of {', '.join(known)}")
+        if self.method == "adaptive" and self.schedule not in ("progress", "off"):
+            raise ValueError("the adaptive method exchanges on progress. Set schedule to progress or off")
+        if self.method != "adaptive" and self.schedule == "progress":
+            raise ValueError("only the adaptive method has the progress schedule")
         if self.profile_name not in PROFILES:
             raise ValueError("unknown profile")
         if self.profile_name == "reference" and (
@@ -173,7 +176,13 @@ class Config:
         if not isinstance(self.levels, dict):
             raise ValueError("levels must be a mapping")
         levels = {int(k): v for k, v in self.levels.items()}
-        if self.depth > 2 and any(n not in levels for n in range(3, self.depth + 1)):
+        if levels and self.schedule == "progress":
+            raise ValueError("the progress schedule has no levels")
+        if (
+            self.depth > 2
+            and self.schedule != "progress"
+            and any(n not in levels for n in range(3, self.depth + 1))
+        ):
             raise ValueError("explicit schedules required above depth two")
         for level, times in levels.items():
             if (
@@ -222,7 +231,7 @@ class Config:
         return self.k**self.depth
 
     def milestones(self):
-        if self.schedule == "off" or not self.depth:
+        if self.schedule in ("off", "progress") or not self.depth:
             return {}
         defaults = {1: list(range(10, 100, 10)), 2: [25, 50, 75]}
         if self.schedule == "rounds":

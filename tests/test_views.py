@@ -20,7 +20,7 @@ from tests.test_workspace import Lines
 
 WAY = re.compile(r"WAY<[\d.]*>")
 WORKER = {"id", "score", "status", "summary", "change", "owner"}
-RECEIVER = {"id", "score", "status", "summary", "change", "author", "direction", "slot"}
+RECEIVER = {"id", "score", "status", "summary", "change", "author", "direction", "slot", "gain"}
 
 
 def way(name):
@@ -126,7 +126,7 @@ class Views(unittest.TestCase):
         task = routes()
         track = Track("1.1", way("1.1"), candidate("1.1", 50))
         self.assertEqual(decide(track, batch, decisions(actions, "Move X."), metric), "combine")
-        request, start, reference, note = Worker(Context(task)).assignment(track)
+        request, start, reference, note = Worker(Context(task)).assignment(track, {})
         self.assertEqual(note, "Move X.")
         self.assertEqual(request.files["route.txt"], start.artifact)
         self.assertEqual(request.files["reference/route.txt"], reference.artifact)
@@ -176,7 +176,7 @@ class Views(unittest.TestCase):
             ("no direction", Track("1", None, candidate("1", 50)), "None. The task statement is your only"),
         ):
             with self.subTest(name):
-                prompt = worker.assignment(track)[0].prompt
+                prompt = worker.assignment(track, {})[0].prompt
                 self.assertIn(expected, prompt)
                 self.assertEqual("# Combination" in prompt, name == "combination")
                 self.assertNotRegex(prompt, r"\{\w*\}")
@@ -202,10 +202,10 @@ class Views(unittest.TestCase):
     def test_the_receiver_prompt_limits_testing(self):
         track = Track("1.1", way("1.1"), candidate("1.1", 50))
         batch = {"1.2": candidate("1.2", 40), "2.1": candidate("2.1", 60)}
-        prompt = Context(routes()).receiver(track, batch, "min").prompt
+        prompt = Context(routes()).receiver(track, batch, "min", {}).prompt
         self.assertIn("Slots: 1.2, 2.1\n", prompt)
         self.assertNotRegex(prompt, r"\{\w*\}")
-        self.assertIn("Read the records first.", prompt)
+        self.assertIn("Read the records and the patches first.", prompt)
         self.assertIn("do not run the task's checks or measure anything again", prompt)
         self.assertIn("Do not edit or combine code yourself", prompt)
         self.assertIn("Once you have one decision per slot, stop.", prompt)
@@ -224,13 +224,13 @@ class Views(unittest.TestCase):
         track = Track("1.1", way("1.1"), wider("1.1", 50))
         track.record(wider("1.2", 45), "min", imported=True)
         batch = {"2.1": wider("2.1", 40)}
-        receiver = context.receiver(track, batch, "min")
+        receiver = context.receiver(track, batch, "min", {})
         self.assertEqual(set(parse(receiver.files["offers/2.1/record.json"])), RECEIVER)
         self.assertEqual(set(parse(receiver.files["best/record.json"])), RECEIVER - {"slot"})
         self.assertIn("OURS", receiver.prompt)
         self.assertIn("OFFER", receiver.prompt)
         decide(track, batch, decisions({"2.1": "combine"}), "min")
-        worker = Worker(context).assignment(track)[0]
+        worker = Worker(context).assignment(track, {})[0]
         self.assertEqual(set(parse(worker.files["reference/record.json"])), WORKER)
         for line in worker.files["context/attempts.jsonl"].splitlines():
             self.assertLessEqual(set(parse(line)), WORKER)

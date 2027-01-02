@@ -31,6 +31,8 @@ TEMPLATES = {
 FEEDBACK = "context/feedback.json"
 ATTEMPTS = "context/attempts.jsonl"
 COMBINED = "context/combined.jsonl"
+IDEAS = "context/ideas.jsonl"
+PATCH = "idea.patch"
 ANALYSIS = "context/analysis.md"
 LIMITS = "context/task_limits.json"
 TUNER, TUNING = "context/tune.py", "context/tune.json"
@@ -51,7 +53,8 @@ TEMPLATE = dict(
 # The candidate fields each role may read. A new field stays hidden until it is listed here.
 FIELDS = dict(
     worker=("id", "score", "status", "summary", "change", "owner"),
-    receiver=("id", "score", "status", "summary", "change", "author", "direction", "slot"),
+    receiver=("id", "score", "gain", "status", "summary", "change", "author", "direction", "slot"),
+    idea=("id", "author", "score", "gain", "cost", "summary", "change"),
     redirect=("id", "score", "status", "summary", "change", "author", "direction", "slot"),
 )
 OWNERS = {OURS: "your track's best candidate", OFFER: "the candidate offered to your track"}
@@ -110,6 +113,13 @@ class Context:
             prompt += TEMPLATES["isolation"]
         return Request(role, actor, number, prompt, files or {}, artifact, agent, steps)
 
+    def patch(self, candidate, candidates):
+        """The exact change that a candidate's round made to the one it started from, if it had a round."""
+        if candidate.start is None:
+            return None
+        start = candidates[candidate.start].artifact
+        return unified_diff_text(start, candidate.artifact, self.task.artifact, None)
+
     @staticmethod
     def attempts(role, track):
         """Every attempt of the track, oldest first, one JSON object per line."""
@@ -128,12 +138,13 @@ class Context:
             parent += f"\n# Task Analysis\n\n{analysis}\n"
         return self.request(role, actor, 0, K=count, parent_direction=parent)
 
-    def redirect(self, track, frontier, metric, analysis=None):
+    def redirect(self, track, frontier, metric, tracks, ideas, analysis=None):
         role, name = "redirect", self.task.artifact
         contents = {
             f"stalled/{name}": track.best.artifact,
             "stalled/record.json": record(role, track.best),
             ATTEMPTS: self.attempts(role, track),
+            IDEAS: "".join(record("idea", idea.candidate, cost=idea.cost) + "\n" for idea in ideas),
         }
         workspace = ""
         if analysis:
@@ -150,11 +161,17 @@ class Context:
             contents,
             workspace=workspace,
             frontier_slots=slots,
+            others="\n\n".join(
+                f"Track {other.name}:\n{describe(other.direction)}"
+                for other in tracks.values()
+                if other is not track
+            )
+            or "None. This is the only track.",
             metric="lower scores are better" if metric == "min" else "higher scores are better",
             direction=describe(track.direction),
         )
 
-    def receiver(self, track, batch, metric, barred=(), analysis=None):
+    def receiver(self, track, batch, metric, candidates, barred=(), analysis=None):
         """A barred offer may be combined, but the worker then starts from the track's own best."""
         role, name = "receiver", self.task.artifact
         contents = {
@@ -170,6 +187,8 @@ class Context:
         for slot, offer in batch.items():
             contents[f"offers/{slot}/{name}"] = offer.artifact
             contents[f"offers/{slot}/record.json"] = record(role, offer, slot=slot)
+            if patch := self.patch(offer, candidates):
+                contents[f"offers/{slot}/{PATCH}"] = patch
         starts = {
             slot: OFFER if slot not in barred and better(metric, offer.score, track.best.score) else OURS
             for slot, offer in batch.items()
@@ -193,6 +212,7 @@ class Context:
         reference=None,
         note=None,
         owners=None,
+        patch=None,
         *,
         adaptive=False,
         analysis=None,
@@ -248,6 +268,12 @@ class Context:
                 f"- `reference/{name}`, `reference/record.json` and `reference/note.md`: the other "
                 "candidate of this round's combination, its record, and what to integrate. Read only.\n"
             )
+            if patch:
+                contents[f"reference/{PATCH}"] = patch
+                workspace += (
+                    f"- `reference/{PATCH}`: the exact change that brought its idea into {other}. The idea "
+                    "is this change, not everything else in that file. Read only.\n"
+                )
             combination = (
                 "\n# Combination\n\nThis round combines two candidates:\n\n"
                 f"- `{name}` is {start}, {OWNERS[start]}. Edit this file.\n"
@@ -286,20 +312,18 @@ class Worker:
     def __init__(self, context):
         self.context = context
 
-    def assignment(self, track, *, adaptive=None, candidates=None, analysis=None):
+    def assignment(self, track, candidates, *, adaptive=None, analysis=None):
         if adaptive is None:
             parent, ref, note, owners = select(track)
-            return self.context.worker(track, parent, ref, note, owners), parent, ref, note
-        parent, ref, note, owners, branch = adaptive.select(track)
+        else:
+            parent, ref, note, owners, branch = adaptive.select(track)
+        # A worker that starts from the offer has its idea already.
+        patch = self.context.patch(ref, candidates) if owners == (OURS, OFFER) else None
+        if adaptive is None:
+            return self.context.worker(track, parent, ref, note, owners, patch), parent, ref, note
         last = adaptive.last_attempt.get(track.name)
         last_diff = None
-        if (
-            last is not None
-            and last.id != parent.id
-            and last.artifact
-            and candidates
-            and last.parent in candidates
-        ):
+        if last is not None and last.id != parent.id and last.artifact and last.parent in candidates:
             before = candidates[last.parent].artifact
             if before:
                 last_diff = unified_diff_text(before, last.artifact, self.context.task.artifact)
@@ -309,6 +333,7 @@ class Worker:
             ref,
             note,
             owners,
+            patch,
             adaptive=True,
             analysis=analysis,
             last_attempt=last,

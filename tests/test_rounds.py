@@ -113,7 +113,7 @@ class Steps(Temporary):
         context = Context(demo())
         track = Track("1", {}, Candidate("initial", "[0,0,0]", 9, "initial", {}, "", "", []))
         self.assertEqual(context.worker(track, track.best).steps, STEP_LIMIT)
-        self.assertIsNone(context.receiver(track, {"2": track.best}, "min").steps)
+        self.assertIsNone(context.receiver(track, {"2": track.best}, "min", {}).steps)
         self.assertIsNone(context.split("root", "root", 2).steps)
         self.assertLess(STEPS, STEP_LIMIT)
 

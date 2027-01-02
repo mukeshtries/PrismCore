@@ -18,6 +18,13 @@ def better(metric, a, b):
     return b is None or (a < b if metric == "min" else a > b)
 
 
+def gained(metric, score, start):
+    """How much better a score is than the one it started from, negative when it is worse."""
+    if score is None or start is None:
+        return None
+    return start - score if metric == "min" else score - start
+
+
 def family(candidates, candidate):
     """The first candidate of the line that this one continues, or None for the initial artifact.
 
@@ -44,6 +51,10 @@ class Candidate:
     parent: str | None = None
     reference: str | None = None
     evaluation: str | None = None
+    # The candidate that its gain is measured from, which is the parent unless the round went on with an
+    # unfinished branch.
+    start: str | None = None
+    gain: float | None = None
 
     def __post_init__(self):
         if self.score is not None and (type(self.score) not in (int, float) or not isfinite(self.score)):
@@ -59,6 +70,7 @@ class Track:
     pair: tuple | None = None
     round: int = 0
     spent: int = 0  # Tokens charged to this track since it last started from another one.
+    cost: int = 0  # Tokens charged to this track since its last round ended.
     queue: list = field(default_factory=list)
     served: bool = False
     busy: bool = False

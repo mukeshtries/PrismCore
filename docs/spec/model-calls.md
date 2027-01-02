@@ -19,8 +19,9 @@ Default CLI execution to offline. Keep live profile selection explicit. Do not s
 | Role | Kind | Input | Output |
 |---|---|---|---|
 | root, group | One tool-free call | Public task with its declared support files inlined, K and the assigned direction if any. Never a candidate, the initial artifact or a score | K directions with representation, construction and improvement |
-| worker | Agent in a private workspace | Prompt with task, direction, outline and the steps of the round. Workspace with the starting candidate, its feedback, support files, the track's attempts, the tuning script and an optional reference. In a combination the prompt names the owner of each file | The edited artifact file, plus a final message with summary and change |
-| receiver, unless an exchange rule decides | Agent in a private workspace | Prompt with task, direction, metric, slots and the starting candidate of each possible combination. Workspace with the track's best, one folder per offer, support files, the track's attempts and what its earlier combinations gained | One decision per slot, ignore or combine |
+| worker | Agent in a private workspace | Prompt with task, direction, outline and the steps of the round. Workspace with the starting candidate, its feedback, support files, the track's attempts, the tuning script and an optional reference, with its patch when it is the offer. In a combination the prompt names the owner of each file | The edited artifact file, plus a final message with summary and change |
+| receiver, unless an exchange rule decides | Agent in a private workspace | Prompt with task, direction, metric, slots and the starting candidate of each possible combination. Workspace with the track's best, one folder per offer with the exact patch and its gain, support files, the track's attempts and what its earlier combinations gained | One decision per slot, ignore or combine |
+| redirect, adaptive method only | Agent in a private workspace | Prompt with task, metric, the stalled direction and those of all other tracks. Workspace with the track's best, the stronger candidates of other tracks, support files, the track's attempts and every idea of the run with its gain and cost | A diagnosis, a new direction and a seed |
 
 Only direction generation is tool-free. A worker never returns code in a message.
 
@@ -42,6 +43,7 @@ Check structure only. Never reject on length, line count or wording.
 |---|---|---|
 | root, group | Exactly K directions, distinct, each with three nonempty text fields and nothing else | Unusable output stops with `invalid_direction`. Any other failure keeps the call: it is retried, or the run pauses. |
 | receiver | One row per slot, each with a known slot and action, at most one combine, a nonempty note on the combine | Apply nothing and record a protocol error with the reason |
+| redirect | A diagnosis, a direction with three nonempty text fields that no track follows, and a listed seed or `self` | Keep the direction, log the reason and count the redirect |
 | worker | A readable artifact file within the task's size limit | Record a failed attempt whose summary is the exact reason |
 
 A worker's summary and change are normalized, never required. The runtime owns actor, parent, score and usage metadata. Do not accept model-written overrides. The reason of a failed call is the CLI's own error message on one line, or without one the single stderr line that decided the class. Keep raw provider diagnostics, meaning the transcript and the rest of stderr, out of subsequent prompts.
@@ -116,6 +118,6 @@ Each adapter accepts a loopback stand-in endpoint in place of the model provider
 
 ## Preview and report
 
-Before live execution, show topology, direction calls, planned rounds, possible exchange batches, budget and expected usage from measured per-role averages when available. Otherwise show counts and mark cost unknown. With unbounded rounds the worker count is unknown and the preview says so. For K=3 and L=2, four initial calls plus nine workers per full ordinary round. All eleven exchange times with nine active recipients add at most 99 receiver invocations total. A combination uses the next normal worker slot.
+Before live execution, show topology, direction calls, planned rounds, possible exchange batches, budget and expected usage from measured per-role averages when available. Otherwise show counts and mark cost unknown. With unbounded rounds the worker count is unknown and the preview says so. Under the progress schedule the exchanges follow from the scores, so their number is unknown too. For K=3 and L=2, four initial calls plus nine workers per full ordinary round. All eleven exchange times with nine active recipients add at most 99 receiver invocations total. A combination uses the next normal worker slot.
 
 Expose totals by role and track, cache hits, unique evaluations, actual and estimated tokens, tokens per unique evaluated proposal, score versus cumulative usage, tool events by type and the access audit. Use the report to identify waste. Avoid any fixed savings claim.

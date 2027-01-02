@@ -7,6 +7,7 @@
 | `cli` | Argument parsing, task loading and provider selection |
 | `config` | Validated configuration, profiles and exchange milestones |
 | `orchestration.search` | Pure search policy: direction tree, exchange schedule, decisions, the two exchange rules and parent selection |
+| `orchestration.adaptive` | The adaptive method: the measure of a round, exchanges on progress, priorities, grace branches and redirects |
 | `orchestration.fork_flush` | The schedule of Fork-and-Flush, the paper's multi-agent control |
 | `orchestration.planning` | Call and cost estimates for `preview` |
 | `workers.protocol` | Structural validation of directions and decisions, and output schemas |
@@ -51,7 +52,7 @@ Search policy does not depend on providers, evaluation or storage. Providers rec
 1. `Run` writes a manifest with the configuration, task and identity digests.
 2. Tool-free direction calls assign one fixed direction to each track. The initial artifact is scored once.
 3. The engine admits work against the shared budget. For each worker round `State` builds a request: a prompt and the files of a private workspace. The provider writes the files into a fresh directory, the agent edits the artifact file in place, and the provider reads that file back. The evaluator scores it on its own pool.
-4. When a milestone is crossed, the current bests are frozen and offered to other tracks. Each receiver is an agent whose workspace holds its track's best and one folder per offer. Receivers decide before their next round. With an exchange rule there is no receiver: `State` applies the rule when the track starts its next round.
+4. When a milestone is crossed, the current bests are frozen and offered to other tracks. The adaptive method has no milestones: a weak round or a breakthrough causes the exchange, and the offers are the candidates that introduced an idea. Each receiver is an agent whose workspace holds its track's best and one folder per offer. Receivers decide before their next round. With an exchange rule there is no receiver: `State` applies the rule when the track starts its next round.
 5. Results are committed as they complete, so one slow track does not delay the others.
 6. A call that fails for infrastructure reasons is held and retried. The run stops on an exhausted budget, completed rounds when a round count is set, a pause or an error, but only pauses while a call is held. Unless paused, the winner is scored on held-out instances when the task provides them, otherwise on the training instances.
 

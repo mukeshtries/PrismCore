@@ -13,13 +13,17 @@ def preview(cfg, measured=None):
     slots = {m: len(levels) * count * (cfg.k - 1) for m, levels in times.items()}
     # With unbounded rounds the run ends on its budget, so the number of worker calls is unknown.
     bounded = isfinite(cfg.rounds)
+    # The progress schedule exchanges when a round shows the need, so nobody knows how often.
+    clocked = cfg.schedule != "progress"
     calls = dict(
         root=int(bool(tree.nodes)),
         group=max(0, len(tree.nodes) - 1),
         worker=count * cfg.rounds if bounded else None,
-        receiver=count * (min(len(times), cfg.rounds - 1) if bounded else len(times))
-        if cfg.exchange == "orchestrator"
-        else 0,
+        receiver=0
+        if cfg.exchange != "orchestrator"
+        else count * (min(len(times), cfg.rounds - 1) if bounded else len(times))
+        if clocked
+        else None,
     )
     if cfg.recon:
         calls["recon"] = 1
@@ -39,14 +43,14 @@ def preview(cfg, measured=None):
         profile=cfg.profile_name,
         method=cfg.method,
         directions=cfg.directions,
-        exchange=cfg.exchange if times else None,
+        exchange=cfg.exchange if times or not clocked else None,
         k=cfg.k,
         depth=cfg.depth,
         tracks=count,
         rounds=record["rounds"],
         calls=calls,
         slots=slots,
-        possible_exchange_batches=count * len(times),
+        possible_exchange_batches=count * len(times) if clocked else None,
         budget={name: record[name] for name in ("tokens", "wall", "evaluations", "cost")},
         expected_tokens_by_role=estimates,
         expected_cost=sum(costs.values()) if cfg.prices and costs.keys() == estimates.keys() else "unknown",

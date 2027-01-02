@@ -72,7 +72,8 @@ def validate_recon(data):
     return cleaned
 
 
-def validate_redirect(data, frontier):
+def validate_redirect(data, frontier, taken=()):
+    """A direction that a track already follows is not a new one."""
     if not isinstance(data, dict):
         raise ValueError("redirect output must be an object")
     if set(data) != {"diagnosis", "direction", "seed"}:
@@ -81,6 +82,8 @@ def validate_redirect(data, frontier):
     if not diagnosis:
         raise ValueError("redirect diagnosis is empty")
     (direction,) = directions({"directions": [data.get("direction")]}, 1)
+    if any(all(text(direction[n]) == text(row.get(n)) for n in DIRECTION) for row in taken):
+        raise ValueError("the new direction is one that a track already follows")
     seed = data.get("seed")
     if not isinstance(seed, str) or (seed != "self" and seed not in frontier):
         raise ValueError(f"unknown redirect seed {seed!r}")

@@ -34,6 +34,7 @@ A run ends when its budget is spent. Set at least one of `--tokens`, `--wall`, `
 - Fork-flush is the paper's multi-agent control. Four branches explore, the best continues alone, and its state is copied to all four again at 33% and 66% of the tokens. It needs `--tokens` and takes no `--rounds`.
 - Solo uses one track with the public task as its instruction and no exchange. Give it a bound such as `--rounds 3`.
 - Token schedules use shared charged tokens, including estimates and all orchestrators. The default within-group interval is 10% and the outside interval is 25%. The scheduler merges coincident events and freezes offers before any receiver acts. Each track can serve one queued event per following round. Unserved milestones appear in the report. The token schedule needs `--tokens`.
+- The adaptive method has no clock: its schedule is `progress`, or `off` for no exchange. Every round is measured by what it gained for its tokens, compared with the median round of the run. A weak round, below a quarter of the median, brings the track up to K ideas from other tracks. Two weak rounds in a row bring it a new direction. A breakthrough, a new best with at least four times the median gain, goes to every other track. `--worth` sets the factor of four and `--stall-rounds` the two rounds. `--max-redirects` limits the new directions. See [search behavior](spec/search.md#progress-instead-of-a-clock).
 - Use `--schedule off` to disable migration. Use `--schedule rounds` for intervals of four and eight completed rounds. It needs a finite `--rounds`. Round schedules synchronize only at configured milestones. Levels count upward from the leaf, and depths above two require explicit schedules for every additional level.
 - Use `--config` with a JSON object whose keys match the long option names with underscores. CLI flags take precedence. Use `--levels` with a JSON object mapping levels to milestone lists.
 
@@ -84,8 +85,9 @@ Every worker and every receiving orchestrator is an agent in a fresh private dir
 | Call | Workspace |
 |---|---|
 | Worker | The starting candidate at the task's artifact filename, the task's support files, `context/feedback.json` with that candidate's evaluation, `context/attempts.jsonl` with every earlier attempt of the track, one line each, and the tuning script `context/tune.py` with `context/tune.json` |
-| Worker, combine round | Also `reference/<artifact>`, `reference/record.json` and `reference/note.md`. The prompt says which file is OURS, the track's own best, which is OFFER, and which one to edit |
-| Receiver | `best/<artifact>` and `best/record.json`, one `offers/<slot>/` folder per offer with the candidate and its `record.json`, the task's support files, `context/attempts.jsonl`, and `context/combined.jsonl` with what each earlier combination of the track brought across and gained |
+| Worker, combine round | Also `reference/<artifact>`, `reference/record.json` and `reference/note.md`. The prompt says which file is OURS, the track's own best, which is OFFER, and which one to edit. When the reference is the offer, `reference/idea.patch` is the change to bring across |
+| Receiver | `best/<artifact>` and `best/record.json`, one `offers/<slot>/` folder per offer with the candidate, its `record.json` and `idea.patch`, the exact change its round made, the task's support files, `context/attempts.jsonl`, and `context/combined.jsonl` with what each earlier combination of the track brought across and gained |
+| Redirect, adaptive method | `stalled/` with the track's best, one `frontier/<slot>/` folder per stronger candidate of another track, the task's support files, `context/attempts.jsonl`, and `context/ideas.jsonl` with what worked anywhere in the run |
 
 A receiver ignores an offer or combines it. An offer whose code its track has already seen never reaches it, and the report counts these as `repeated_offers`. At most half the tracks can build on the same original candidate. A track beyond that can still combine with it, but starts from its own best, and the report marks that decision `limited`.
 
@@ -113,10 +115,10 @@ When a run ends or pauses, it writes these files to `<run>/prismtrace/`. After a
 | File | Records |
 |---|---|
 | `directions` | One per attempt with the track's best so far. `tracks` has totals and the direction. `similarity` compares the bests of every two tracks at each milestone |
-| `worker_rounds` | One per attempt: parent, reference, score change, lines changed, whether the artifact is the parent's or an earlier candidate's |
+| `worker_rounds` | One per attempt: parent, reference, score change, `gain`, `cost` and `progress` (weak, ordinary or breakthrough, with the adaptive method), lines changed, whether the artifact is the parent's or an earlier candidate's |
 | `worker_behaviour` | One per try: commands, tool events, input and thinking tokens, versions, final state, and whether it timed out or was interrupted |
 | `parent_selection` | One per worker call: the parent, how often the track has used it, and rounds in a row without a gain. `parents` has totals |
-| `exchanges` | One per offered slot: own best, offer, action, the receiver's reason and note, whether the track was offered the same candidate before, and the score of the round that followed. An exchange rule gives the reason `rule`. `unserved` lists offers no receiver saw, and `dropped` counts those left out because the track had already seen the same code |
+| `exchanges` | One per offered slot: what caused the exchange (`trigger`: weak or breakthrough, null under a clock), own best, offer, action, the receiver's reason and note, whether the track was offered the same candidate before, and the score of the round that followed. An exchange rule gives the reason `rule`. `unserved` lists offers no receiver saw, and `dropped` counts those left out because the track had already seen the same code |
 | `evaluator` | One per evaluation with its instance scores and times. `instances` has the range of each training instance. `noise` is the spread of the final repeats, null with fewer than two |
 | `budget` | One per charged try, with totals by role and track and the tokens spent since the last improvement. `model_calls` lists the usage of each model call in the try, null when the agent reports only totals, as Codex and Claude Code do |
 
@@ -124,7 +126,7 @@ When a run ends or pauses, it writes these files to `<run>/prismtrace/`. After a
 - A value that was not recorded is null. A try that was killed has null commands, because its transcript was lost.
 - `input_tokens` includes cached input and `thinking_tokens` is part of the output. Both are what the provider reported, summed over the turns of the try, and null unless every turn reported them. A retried call has one record per try.
 - `model_calls` leaves out a call that was cut off, because its usage was never reported. The try is still charged for it by estimate.
-- `score_change` is the new score minus the parent's, so an improvement is negative when the metric is `min`.
+- `score_change` is the new score minus the parent's, so an improvement is negative when the metric is `min`. `gain` is positive for an improvement under either metric. `cost` is the tokens of the track since its previous round. `gain`, `cost` and `progress` are null in runs recorded before they existed, and such runs cannot be resumed or audited.
 - Lines are compared as a set with counts. A moved line is not a change, and a one-line artifact shares either all of its lines or none. `lines_in_common` runs from 0 to 1.
 - `events` is the length of the event log the file was built from.
 

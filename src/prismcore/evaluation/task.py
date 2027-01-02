@@ -13,7 +13,7 @@ from prismtrace.serialization import encode, parse
 # Workspace directories the runtime fills. A task's own files may not use them.
 RESERVED = ("context", "reference", "best", "offers")
 # Files the runtime puts beside a candidate inside those directories.
-RECORDS = ("record.json", "note.md")
+RECORDS = ("record.json", "note.md", "idea.patch")
 VARIABLE = re.compile(r"\$\{([A-Z_][A-Z0-9_]*)\}")
 
 

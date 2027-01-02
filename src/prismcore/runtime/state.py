@@ -8,9 +8,19 @@ from prismtrace.serialization import digest
 from ..config import Config
 from ..evaluation.evaluator import evaluation_key
 from ..evaluation.task import Task
-from ..orchestration.adaptive import AdaptivePolicy
+from ..orchestration.adaptive import BREAKTHROUGH, AdaptivePolicy, Progress
 from ..orchestration.fork_flush import ForkFlush
-from ..orchestration.search import Candidate, Schedule, Track, Tree, better, decide, family, rule
+from ..orchestration.search import (
+    Candidate,
+    Schedule,
+    Track,
+    Tree,
+    better,
+    decide,
+    family,
+    gained,
+    rule,
+)
 from ..providers.base import ANSWERED, HELD, Reply, fault_of
 from ..workers.protocol import CHOICES, directions, text, validate_recon, validate_redirect
 from ..workers.worker import Context, Worker
@@ -47,12 +57,8 @@ class State:
         self.metric = self.task.metric
         self.cfg = Config(**header["config"])
         self.tree = Tree(self.cfg)
-        self.schedule = (
-            ForkFlush(self.cfg.tokens, self.metric)
-            if self.cfg.method == "fork-flush"
-            else Schedule(self.tree, self.metric)
-        )
         self.adaptive = AdaptivePolicy(self.cfg, self.metric) if self.cfg.method == "adaptive" else None
+        self.schedule = self.scheduler()
         self.analysis = None
         self.redirections = []
         self.worker = worker or Worker(Context(self.task))
@@ -72,6 +78,7 @@ class State:
         self.trace = []
         self.decisions = []
         self.events = []
+        self.triggers = {}  # Per exchange of the progress schedule: what caused it.
         self.stop = None
         self.error = None
         self.tampered = False
@@ -84,6 +91,13 @@ class State:
         self.access = []
         self.tools = {}
         self.reset_accounting()
+
+    def scheduler(self):
+        if self.cfg.method == "fork-flush":
+            return ForkFlush(self.cfg.tokens, self.metric)
+        if self.cfg.schedule == "progress":
+            return Progress(self.adaptive)
+        return Schedule(self.tree, self.metric)
 
     def reset_accounting(self):
         self.budget = Budget(self.cfg)
@@ -119,13 +133,18 @@ class State:
             return triggered
         for event in self.schedule.cross(self.budget.tokens, self.tracks):
             time = event["time"]
+            self.triggers[time] = event.get("trigger")
+            # A breakthrough does not wait behind older offers, or for the next round of a track that has
+            # already decided before this one.
+            urgent = event.get("trigger") == BREAKTHROUGH
             snapshot, repeated = {}, {}
             for name, batch in event["batches"].items():
                 track = self.tracks[name]
                 # The exchange rules make no call, so a repeated offer costs them nothing.
                 fresh = track.fresh(batch) if self.cfg.exchange == "orchestrator" else batch
                 if fresh:
-                    track.queue.append((time, fresh))
+                    track.queue.insert(0 if urgent else len(track.queue), (time, fresh))
+                    track.served = track.served and not urgent
                 if len(fresh) < len(batch):
                     repeated[name] = [slot for slot in batch if slot not in fresh]
                 snapshot[name] = {slot: c.id for slot, c in fresh.items()}
@@ -208,7 +227,7 @@ class State:
         for t in ordered:
             if self.cfg.exchange == "orchestrator" and self.waits(t):
                 role = "receiver"
-            elif self.adaptive is not None and self.adaptive.should_redirect(t, self.tracks):
+            elif self.adaptive is not None and self.adaptive.should_redirect(t):
                 role = "redirect"
             else:
                 role = "worker"
@@ -233,6 +252,7 @@ class State:
                 track=track.name,
                 round=round,
                 time=time,
+                trigger=self.triggers.get(time),
                 status=status,
                 reason=reason,
                 limited=limited,
@@ -261,13 +281,15 @@ class State:
                 barred = {slot for slot, offer in stronger.items() if not self.room(t, offer)}
                 lines = {family(self.candidates, c) for s, c in stronger.items() if s not in barred}
                 self.claims[call] = actor, lines, barred
-                request = context.receiver(t, batch, self.metric, barred, self.analysis)
+                request = context.receiver(t, batch, self.metric, self.candidates, barred, self.analysis)
             elif role == "redirect":
                 open_to = {n: o for n, o in self.tracks.items() if o is not t and self.room(t, o.best)}
-                batch = self.adaptive.frontier(open_to, exclude=actor)
+                batch = self.adaptive.frontier(t, open_to)
                 lines = {family(self.candidates, c) for c in batch.values()}
                 self.claims[call] = actor, lines, set()
-                request = context.redirect(t, batch, self.metric, self.analysis)
+                request = context.redirect(
+                    t, batch, self.metric, self.tracks, self.adaptive.ideas, self.analysis
+                )
             else:
                 if self.cfg.exchange != "orchestrator" and self.waits(t):
                     # A rule needs no model call, so it is applied as the round starts.
@@ -275,16 +297,14 @@ class State:
                     before_best = t.best.id
                     response = rule(self.cfg.exchange, t, offers, self.metric)
                     status = decide(t, offers, response, self.metric)
+                    t.judged |= {offer.artifact for offer in offers.values()}
                     if self.adaptive is not None and t.best.id != before_best:
-                        self.adaptive.note_adoption(t, True)
+                        self.adaptive.note_adoption(t)
                     self.decided(t, t.round + 1, due, status, response["decisions"])
                     exchange = dict(milestone=due, status=status, **response)
-                if self.adaptive is not None:
-                    request, parent, ref, _ = self.worker.assignment(
-                        t, adaptive=self.adaptive, candidates=self.candidates, analysis=self.analysis
-                    )
-                else:
-                    request, parent, ref, _ = self.worker.assignment(t)
+                request, parent, ref, _ = self.worker.assignment(
+                    t, self.candidates, adaptive=self.adaptive, analysis=self.analysis
+                )
             t.busy = True
         self.active[call] = (request, parent, ref, batch, node, time)
         # The manifest lets replay rebuild this request and compare every file with what was stored.
@@ -321,6 +341,7 @@ class State:
         self.calls[role] += 1
         if request.actor in self.tracks:
             self.tracks[request.actor].spent += charge["tokens"]
+            self.tracks[request.actor].cost += charge["tokens"]
         for row in (self.roles[role], self.actors.setdefault(request.actor, tally())):
             row["calls"] += 1
             for key in (
@@ -441,7 +462,8 @@ class State:
             try:
                 if failed:
                     raise ValueError(result.error or "the call was refused")
-                picked = validate_redirect(result.body, batch)
+                taken = [other.direction for other in self.tracks.values()]
+                picked = validate_redirect(result.body, batch, taken)
                 track.direction = picked["direction"]
                 self.adaptive.mark_redirected(track)
                 seed_id = None
@@ -507,6 +529,9 @@ class State:
         t = self.tracks[req.actor]
         t.busy = False
         cid = f"{req.actor}:{req.round}"
+        # A round that goes on with an unfinished branch has to beat the track's best, not the branch.
+        base = t.best if better(self.metric, t.best.score, parent.score) else parent
+        cost, t.cost = t.cost, 0
         candidate = Candidate(
             cid,
             code or "",
@@ -520,6 +545,8 @@ class State:
             parent.id,
             ref and ref.id,
             eid,
+            base.id,
+            gained(self.metric, score, base.score),
         )
         self.candidates[cid] = candidate
         if ref is not None:
@@ -533,9 +560,12 @@ class State:
                 )
             )
         local = t.record(candidate, self.metric)
-        if self.adaptive is not None:
-            self.adaptive.record_attempt(t, candidate, parent, ref, local, cut_off=cut_off)
         global_gain = better(self.metric, score, self.best.score if self.best else None)
+        worth = None
+        if self.adaptive is not None:
+            worth = self.adaptive.record_attempt(
+                t, candidate, parent, ref, base, cost, local, global_gain, cut_off=cut_off
+            )
         tie = (
             self.best
             and score is not None
@@ -552,6 +582,9 @@ class State:
             score=score,
             status=status,
             local=local,
+            gain=candidate.gain,
+            cost=cost,
+            progress=worth,
             tokens=self.budget.tokens,
             best=self.best and self.best.score,
         )
@@ -754,7 +787,7 @@ class State:
             if fork:
                 self.adaptive.reset_for_fork()
         if fork or diff & {"schedule", "levels"}:
-            self.schedule = Schedule(self.tree, self.metric)
+            self.schedule = self.scheduler()
             self.schedule.offset = min((t.round for t in self.tracks.values()), default=0)
             for t in self.tracks.values():
                 t.queue.clear()

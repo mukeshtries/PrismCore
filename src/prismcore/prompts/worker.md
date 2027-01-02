@@ -16,7 +16,7 @@ Your direction states the core strategy of this track. Follow it in every round.
 
 You have {steps} steps. Each command and each file edit is one step. A round that goes well past that is cut off, and `{artifact}` is then scored as it is.
 
-1. Pick one idea that the earlier attempts have not tried. In a combination, the idea is to integrate the reference as the note says. On an active branch, it is to finish that branch.
+1. Pick one idea that the earlier attempts have not tried. In a combination, the idea is the one change that the note names: bring that change across, not the rest of the reference. On an active branch, it is to finish that branch.
 2. Read only the parts that the idea touches. The outline below gives their line numbers. Do not print a whole long file, and keep the output of your commands short: every later step reads all of it again.
 3. Make the change and check it. Keep a working version in `{artifact}` at all times.
 4. If the idea has settings to tune, tune them once, with the script below. Do not write a tuning script of your own or try values by hand.

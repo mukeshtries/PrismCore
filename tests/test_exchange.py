@@ -67,13 +67,30 @@ class Exchanges(unittest.TestCase):
         machine.State.room = watched
         self.addCleanup(setattr, machine.State, "room", room)
         base = self.path
-        for method in ("polyphonic", "adaptive"):
+
+        def stuck(sign):
+            """Only 2.2 goes on gaining, so every other track keeps looking at its ideas."""
+            eager = self.eager(sign)
+
+            def script(req, work, cancel):
+                if req.role == "worker" and req.round > 1 and req.actor != "2.2":
+                    value = (work / req.artifact).read_text().splitlines()[0]
+                    return edit(req, work, f"{value}\n{req.actor}:{req.round}\n")
+                return eager(req, work, cancel)
+
+            return script
+
+        progress = dict(schedule="progress", levels={}, max_redirects=0, rounds=6, combine_grace=0)
+        for method, script, settings in (
+            ("polyphonic", self.eager, {}),
+            ("adaptive", stuck, dict(progress, speculative_grace=0)),
+        ):
             for metric, sign, initial in (("min", 1, "2000"), ("max", -1, "-2000")):
                 for ordered in (True, False):
                     with self.subTest(method=method, metric=metric, ordered=ordered):
                         self.path = base.with_name(f"{method}-{metric}-{ordered}")
                         report = self.run_tracks(
-                            self.eager(sign), metric, initial, method=method, ordered=ordered
+                            script(sign), metric, initial, method=method, ordered=ordered, **settings
                         )
                         state = replay(Store(self.path))
                         lines = Counter(family(state.candidates, t.best) for t in state.tracks.values())

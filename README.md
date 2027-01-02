@@ -6,7 +6,7 @@ It runs locally, has no runtime dependencies and defaults to a deterministic off
 
 ## Features
 
-- **Structured exploration.** A direction tree assigns each track a fixed strategy. Tracks run concurrently and share results only at exchange milestones.
+- **Structured exploration.** A direction tree assigns each track a fixed strategy. Tracks run concurrently and share results only at exchanges: at fixed shares of the budget, or with the adaptive method when a track gains too little or one finds a breakthrough.
 - **Private workspaces.** Workers and receiving orchestrators are agents with tools. Each call gets a fresh directory holding exactly the files it may see. Only direction generation is a tool-free call.
 - **Trusted evaluation.** The task defines its evaluator and its limits. A trusted driver computes every score and runs untrusted candidates in a sandboxed child process. Held-out data stays outside every workspace.
 - **Shared accounting.** Every role draws on one budget covering tokens, wall time, evaluations and optional cost. A run ends when its budget is spent. Reported, estimated and simulated usage are kept separate.
