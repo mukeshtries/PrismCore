@@ -9,8 +9,7 @@ from statistics import median
 from prismtrace.serialization import digest, encode, parse
 
 from ..workers.protocol import OPTIMIZE
-from ..workers.worker import LOOPS
-from .base import SESSION, Reply, collect, prepare, reopen, saved, unstarted
+from .base import SESSION, Reply, collect, prepare, reopen, saved, step_again, unstarted
 
 FAMILIES = (
     "coordinate descent",
@@ -52,11 +51,13 @@ class Scripted:
         tmp = tempfile.TemporaryDirectory() if owned else None
         try:
             root = Path(tmp.name).resolve() if owned else Path(root)
-            work, kept = prepare(request, root / "work"), root / SESSION
+            again = step_again(root, request.step) if request.artifact else False
+            work = prepare(request, root / "work", overwrite=not again and request.step > 1)
+            kept = root / SESSION
             if request.artifact:
                 reopen(request, kept)
                 with (kept / "memory.txt").open("a") as memory:
-                    memory.write(f"{request.kind} {request.actor}:{request.round}\n")
+                    memory.write(f"{request.kind} {request.actor}:{request.round}.{request.step}\n")
             reply = self.script(request, work, cancel) if self.script else None
             if reply is None and request.role == "recon":
                 reply = Reply(self.recon(work), [dict(input=30, output=30)])
@@ -65,7 +66,7 @@ class Scripted:
             elif reply is None and request.role == "receiver":
                 reply = Reply(self.receive(request.prompt, work), [dict(input=10, output=10)])
             elif reply is None:
-                rng = random.Random(digest([self.seed, request.actor, request.round]))
+                rng = random.Random(digest([self.seed, request.actor, request.round, request.step]))
                 play = self.optimize if request.kind == OPTIMIZE else self.explore
                 reply = Reply(play(request, work, rng), [dict(input=50, output=50)])
             reply.workspace = reply.workspace or str(work)
@@ -156,22 +157,23 @@ class Scripted:
 
     @classmethod
     def optimize(cls, request, work, rng):
-        """Five loops: move one coordinate, and keep the move only if the error gets smaller."""
+        """One step: move one coordinate by 1."""
         path = work / request.artifact
         known = cls.measured(path, work)
         if known is None:
             return dict(summary="Keep the version", change="No numeric feedback")
         values, residuals = known
-        loops = []
-        for number in range(1, LOOPS + 1):
-            axis, step = rng.randrange(len(values)), rng.choice((-1, 1))
-            better = abs(residuals[axis] - step) < abs(residuals[axis])
-            if better:
-                values[axis] += step
-                residuals[axis] -= step
-                path.write_text(encode(values))
-            loops.append(f"{number}. coordinate {axis} by {step}: {'kept' if better else 'undone'}")
-        return dict(summary=f"Optimized in {LOOPS} loops", change=", ".join(loops))
+        axis = rng.randrange(len(values))
+        if residuals[axis] != 0 and rng.randrange(3) != 0:
+            step = 1 if residuals[axis] > 0 else -1
+        else:
+            step = rng.choice((-1, 1))
+        values[axis] += step
+        path.write_text(encode(values))
+        return dict(
+            summary=f"Optimize step {request.step}: coordinate {axis}",
+            change=f"coordinate {axis} by {step:+d}",
+        )
 
     @classmethod
     def explore(cls, request, work, rng):

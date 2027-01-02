@@ -87,7 +87,7 @@ class Exchanges(unittest.TestCase):
     def test_the_receiver_knows_where_a_combination_starts(self):
         self.run_tracks(self.eager())
         store = Store(self.path)
-        workers = {(call["actor"], call["round"]): call for call in workspaces(store)}
+        workers = {(call["actor"], call["round"]): call for call in workspaces(store) if call["step"] == 1}
         owners = set()
         for call in workspaces(store, "receiver"):
             shown = re.search(r"^Starting candidate if combined: (.*)$", call["prompt"], re.M)[1]

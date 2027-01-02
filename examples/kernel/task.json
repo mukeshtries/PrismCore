@@ -10,7 +10,6 @@
     "tests/submission_tests.py": {"file": "${KERNEL_TAKEHOME}/tests/submission_tests.py"}
   },
   "statement": ["problem.py"],
-  "score": ["${PYTHON}", "score.py"],
   "training": [{"forest_height": 10, "rounds": 16, "batch_size": 256, "checks": 8}],
   "evaluator": {
     "entry": ["${PYTHON}", "driver.py"],

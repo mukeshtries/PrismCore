@@ -50,10 +50,10 @@ Search policy does not depend on providers, evaluation or storage. Providers rec
 1. `Run` writes a manifest with the configuration, task and identity digests.
 2. One agent analyses the task. Tool-free direction calls then assign one direction to each track. The initial artifact is scored once.
 3. The engine admits work against the token budget. The policy says what each idle track does next: explore, optimize, look at offers or get a new direction.
-4. For a round, `State` builds a request: a prompt and the files of a private workspace, and for an optimize round also the saved session of the agent that made the version. The provider writes the files into a fresh directory, the agent edits the artifact file in place, and the provider reads that file and the session back. The evaluator scores the file on its own pool, and the session is stored with the candidate.
+4. For a round, `State` drives the worker one step at a time in one shared workspace and session (`calls/<home>`). For an optimize round step 1 copies the saved session of the agent that made the track's best version. On each step the agent edits the artifact file in place and stops, the provider reads the file and session back, and the evaluator scores the file on its own pool. Each next message begins with the previous step's score or error and whether it was kept or undone. In an optimize round, the harness keeps better versions, restores the last kept file otherwise, and ends after `optimize_steps` steps. In an explore round, the harness ends immediately if the step beats the round's base, otherwise asks to fix the same idea up to `explore_fixes` times without undoing between fixes, and keeps the best-scoring version of the round. When the round ends, it becomes one attempt in the track's history and the session is stored with the candidate.
    A weak round or a breakthrough causes an exchange. The offers are the candidates that introduced an idea. Each receiver is an agent whose workspace holds its track's best and one folder per offer, and it decides before the track's next explore round.
 5. Results are committed as they complete, so one slow track does not delay the others.
-6. A call that fails for infrastructure reasons is held and retried. The run ends when the token budget is spent or on an error, and only pauses while a call is held. Unless paused, the winner is scored on held-out instances when the task provides them, otherwise on the training instances.
+6. A call that fails for infrastructure reasons is held and retried at the same step. The run ends when the token budget is spent or on an error, and pauses while a call is held or a round is still open between steps. Unless paused, the winner is scored on held-out instances when the task provides them, otherwise on the training instances.
 
 Every step passes through `State` and is logged with its effect. A call's start event records its prompt digest and its file manifest as blob digests. Replay repeats the same transitions from the log, rebuilds every request and compares the effects, so an audit makes no provider or evaluator calls.
 
@@ -68,7 +68,7 @@ Replay, resume, fork and audit read `events`, `journal` and `blobs/` only. The t
 | `events` | Ordered, hash-linked state transitions |
 | `journal` | Independent evaluator ledger |
 | `blobs/` | Prompts, workspace files, replies with their tool events, sessions, artifacts and results by digest |
-| `calls/` | The workspace and the session of each unfinished call |
+| `calls/` | The workspace and the session of each unfinished call or open round |
 | `trace` | Hash-linked record of code versions and scoring times |
 | `trace_blobs/` | The contents that `trace` refers to, by digest |
 | `prismtrace/` | One JSON file per search stage |

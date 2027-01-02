@@ -61,7 +61,8 @@ class Runtime(unittest.TestCase):
 
         cfg = offline(k=2, depth=3)
         report = self.run_case(cfg, script, task, number=2, scorer=Private(task))
-        calls = dict(recon=1, root=1, group=6, worker=16, receiver=0, redirect=0)
+        # Each non-improving explore round runs 1 build + 3 fixes = 4 steps; 8 tracks x 2 rounds x 4 = 64.
+        calls = dict(recon=1, root=1, group=6, worker=64, receiver=0, redirect=0)
         self.assertEqual(report["calls"], calls)
         splits = [r for r in requests if r.role in ("root", "group")]
         for req in splits:
@@ -73,7 +74,7 @@ class Runtime(unittest.TestCase):
             self.assertNotIn("AGENTS", req.prompt)
             self.assertNotIn("Isolation", req.prompt)
         for actor in {r.actor for r in requests if r.role == "worker"}:
-            rows = [r for r in requests if r.actor == actor and r.role == "worker"]
+            rows = [r for r in requests if r.actor == actor and r.role == "worker" and r.step == 1]
             # The second round differs only in what it can read about the first.
             first, second = (row.prompt.split("# Evidence")[0] for row in rows)
             self.assertEqual(first, second)
@@ -87,8 +88,8 @@ class Runtime(unittest.TestCase):
             self.assertNotIn("87", content(rows[0]))
             self.assertNotIn("AGENTS", content(rows[0]))
             self.assertIn("Work only inside this directory", rows[0].prompt)
-        self.assertEqual(report["cache_hits"], 16)
-        self.assertEqual(report["usage"]["simulated"], 60 + 2300)
+        self.assertEqual(report["cache_hits"], 64)
+        self.assertEqual(report["usage"]["simulated"], 60 + 7100)
 
     def test_hidden_marker_after_ignore(self):
         requests = []
@@ -144,7 +145,7 @@ class Runtime(unittest.TestCase):
                     return done
                 if req.actor == "1.2":
                     return edit(req, work, "[1,0,0]" if req.round == 1 else "bad")
-                (work / req.artifact).unlink()
+                (work / req.artifact).unlink(missing_ok=True)
                 return reply({"summary": "removed the file", "change": "none"})
 
             task = Task("public", "[0,0,0]", metric, [[5, 5, 2]], artifact="candidate.json")
@@ -153,7 +154,8 @@ class Runtime(unittest.TestCase):
             self.assertEqual(report["winner"]["score"], 0)
             self.assertTrue(any(x["local"] and not x["global"] for x in report["trace"]))
             self.assertEqual(report["failed_attempts"], 5)
-            self.assertEqual(report["calls"]["worker"], 8)
+            # 1.1: 1+4=5, 1.2: 1+4=5, 2.1: 4+4=8, 2.2: 4+4=8.
+            self.assertEqual(report["calls"]["worker"], 26)
 
     def test_invalid_generation(self):
         report = self.run_case(offline(), lambda r, w, c: None if r.agent else reply({"directions": []}))
@@ -197,9 +199,11 @@ class Runtime(unittest.TestCase):
 
         cfg = offline(k=2, depth=2, stall_rounds=99)
         report = self.run_case(cfg, script, number=3)
-        self.assertEqual(report["calls"]["worker"], 12)
+        # 1.1 improves in rounds 1 & 2 (1 step each) and repeats in round 3 (4 steps) = 6;
+        # the other 3 tracks improve in round 1 (1 step) and repeat in rounds 2 & 3 (4 steps each) = 9 each.
+        self.assertEqual(report["calls"]["worker"], 33)
         self.assertEqual(report["calls"]["receiver"], 3)
-        first, *_, combined = (r for r in seen if r.actor == "1.2")
+        first, *_, combined = (r for r in seen if r.actor == "1.2" and r.step == 1)
         donor = next(r for r in seen if r.actor == "1.1")
         # The track continues from the stronger candidate and keeps its own direction.
         self.assertEqual(combined.files["candidate.json"], "[5,5,2]")
@@ -220,7 +224,8 @@ class Runtime(unittest.TestCase):
         )
         self.assertIsNone(report["winner"])
         self.assertEqual(report["failed_attempts"], 3)
-        self.assertEqual(report["cache_hits"], 3)
+        # 3 rounds x 4 steps (1 build + 3 fixes) = 12 cache hits after initial.
+        self.assertEqual(report["cache_hits"], 12)
         self.assertFalse((self.root / "case" / "winner.txt").exists())
 
     def test_completion_order_race(self):
@@ -319,7 +324,8 @@ class Runtime(unittest.TestCase):
 
         cfg = offline(k=2, depth=2, tokens=17000, max_response=100, reserve=100)
         report = self.run_case(cfg, script, number=3)
-        self.assertEqual(report["usage"]["estimated"], 12 * 190)
+        # Round 1 beats initial (1 step x 4 tracks = 4); rounds 2 & 3 repeat (4 steps x 8 = 32) -> 36 worker calls.
+        self.assertEqual(report["usage"]["estimated"], 36 * 190)
         self.assertEqual(report["roles"]["group"]["cached_input_subset"], 60)
         self.assertEqual(report["roles"]["root"]["reasoning_subset"], 12)
         self.assertEqual(report["usage"]["reported"], 0)
@@ -346,5 +352,5 @@ class Runtime(unittest.TestCase):
         report = self.run_case(offline("solo"), clock=lambda: next(ticks), number=3)
         # The clock is only reported. It ends nothing.
         self.assertGreater(report["usage"]["elapsed"], 3)
-        self.assertEqual(report["calls"]["worker"], 3)
+        self.assertEqual(len(report["trace"]), 3)
         self.assertEqual(report, audit(self.root / "case"))

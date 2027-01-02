@@ -13,7 +13,7 @@ from prismtrace.serialization import parse
 from ..process import kill
 from ..workers.protocol import text as one_line
 from ..workers.worker import inline
-from .base import SESSION, collect, prepare, read_back, reopen, saved, unstarted
+from .base import SESSION, collect, prepare, read_back, reopen, saved, step_again, unstarted
 
 # The failure class of an HTTP status. Any other client error is a refused request.
 STATUSES = {401: "auth", 403: "auth", 402: "limit", 429: "limit"}
@@ -32,11 +32,10 @@ OTHERS = (
     "\n\nEvery file you were given is named in this prompt, so you need not list the folder. When you need "
     "files that are not shown here, open the parts you need of them together in one step."
 )
-# What an agent reads first when it goes on with a round that was stopped. The whole prompt follows.
+# What an agent reads first when it goes on with a step that was stopped. The whole prompt follows.
 AGAIN = (
-    "You were stopped in the middle of this round and now go on with it. Your files are as you left them. "
-    "What you have already done in this round counts, so continue from there and do not start over. These "
-    "were and still are your instructions:\n\n"
+    "You were stopped in the middle of this step and now go on with it. Your files are as you left them. "
+    "Continue from there and do not start over. These were and still are your instructions:\n\n"
 )
 
 
@@ -88,12 +87,15 @@ def shell_setup(work):
     return f"export HOME={home} TMPDIR={home}/.tmp TMPPREFIX={home}/.tmp/zsh\n"
 
 
-def small_files(request, work):
+def small_files(request, work, *, again=False):
     """The small files of an agent's workspace as prompt text, smallest first until the room is used.
 
     They are read now, not taken from the request, because an earlier try may have edited them.
     """
-    texts = {name: read_back(name, work)[0] for name in request.files}
+    names = list(request.files)
+    if again and request.artifact and request.artifact not in request.files:
+        names.append(request.artifact)
+    texts = {name: read_back(name, work)[0] for name in names}
     room, shown = SMALL, set()
     for name in sorted((name for name in texts if texts[name] is not None), key=lambda n: len(texts[n])):
         room -= len(texts[name])
@@ -101,7 +103,8 @@ def small_files(request, work):
             break
         shown.add(name)
     copies = "".join(inline(name, texts[name]) for name in texts if name in shown)
-    return (SHOWN + copies if shown else "") + OTHERS
+    tail = OTHERS if request.step == 1 else ""
+    return (SHOWN + copies if shown else "") + tail
 
 
 def try_programs():
@@ -176,13 +179,17 @@ class Cli:
             said = one_line(getattr(problem, "stderr", None))
             raise ValueError(f"{self.name} preflight failed" + (f": {said}" if said else "")) from problem
 
-    def prompt(self, request, work):
+    def prompt(self, request, work, *, again=False):
         """What the CLI is told. `work` already holds the request's files."""
         if not request.agent:
             return request.prompt
         names = ", ".join(f"`{name}`" for name in self.missing)
-        absent = f"\n\nThese programs do not run here: {names}. Check your work with others." if names else ""
-        return request.prompt + small_files(request, work) + absent
+        absent = (
+            f"\n\nThese programs do not run here: {names}. Check your work with others."
+            if names and request.step == 1
+            else ""
+        )
+        return request.prompt + small_files(request, work, again=again) + absent
 
     def counted(self, kept):
         """What `parse` needs to leave out the usage that the CLI counts again when it opens a session."""
@@ -201,10 +208,14 @@ class Cli:
     def attempt(self, request, cancel, root):
         try:
             kept = Path(root).resolve() / SESSION
-            again = reopen(request, kept) if request.artifact else False
+            again = step_again(root, request.step, mark=False) if request.artifact else False
+            if request.artifact:
+                reopen(request, kept)
             with self.session(root, request.role, request.agent) as (args, env, work):
-                prepare(request, work)
-                prompt = (AGAIN if again else "") + self.prompt(request, work)
+                prepare(request, work, overwrite=not again and request.step > 1)
+                if request.artifact:
+                    step_again(root, request.step, mark=True)
+                prompt = (AGAIN if again else "") + self.prompt(request, work, again=again)
                 counted = self.counted(kept)
                 start = time.monotonic()
                 reply = self.parse(*self.execute(args, env, work, prompt, cancel), **counted)

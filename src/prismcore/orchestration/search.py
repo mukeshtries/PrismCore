@@ -55,6 +55,7 @@ class Candidate:
     gain: float | None = None
     kind: str | None = None  # Whether an explore or an optimize round made it.
     session: str | None = None  # The saved session of the agent that made it.
+    last_step: dict | None = None  # Result of the last step of the round that made it.
 
     def __post_init__(self):
         if self.score is not None and (type(self.score) not in (int, float) or not isfinite(self.score)):

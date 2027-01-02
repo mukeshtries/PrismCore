@@ -21,6 +21,7 @@ class Request:
     kind: str | None = None  # Of a worker round: explore or optimize.
     # The saved session that the agent goes on with. The state names it, and the run passes its files.
     session: str | dict | None = None
+    step: int = 1  # Step number within a worker round (1-based).
 
 
 @dataclass
@@ -98,26 +99,44 @@ def reopen(request, folder):
     return False
 
 
-def prepare(request, work):
-    """Write the request's files unless this workspace already holds them.
+def step_again(root, step, *, mark=True):
+    """Whether this call is a retry or resume of the same step inside `root`."""
+    marker = Path(root) / "step"
+    text = str(step)
+    if marker.is_file() and marker.read_text() == text:
+        return True
+    if mark:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(text)
+    return False
 
-    The CLI home setup may create empty helper directories first. Those do not mean the call
-    has started editing, so a retry or a resume keeps a partly edited file and a first call
-    still receives the request.
+
+def prepare(request, work, *, overwrite=False):
+    """Write the request's files into the workspace.
+
+    When `overwrite` is False (step 1 or a retry of a step), an existing workspace is kept as it is so a
+    retry or resume preserves partial edits. When `overwrite` is True (starting a new step in an existing
+    workspace), the request's files are written in place, replacing symlinks or directories if needed.
     """
     work = Path(work)
-    if work.is_dir() and any((work / name).exists() for name in request.files):
+    if not overwrite and work.is_dir() and any((work / name).exists() for name in request.files):
         return work
     return materialize(request, work)
 
 
 def materialize(request, root):
-    """Write the request's files into a fresh directory."""
+    """Write the request's files into a directory."""
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
     for name, content in request.files.items():
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
+        if path.is_symlink():
+            path.unlink()
+        elif path.is_dir():
+            shutil.rmtree(path)
+        elif path.exists():
+            path.unlink()
         path.write_bytes(content.encode())
     return root
 

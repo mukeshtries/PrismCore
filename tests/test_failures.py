@@ -472,7 +472,7 @@ class OneCall(Case):
             if (req.role, req.actor) == ("receiver", "1.1"):
                 return self.dropped()
 
-        report, tries = self.nine(bad, number=4)
+        report, tries = self.nine(bad, number=4, explore_fixes=0)
         self.assertEqual(report["held"], [])
         self.assertEqual(len(tries), SCRIPTED["call_failures"])
         logged = [row for row in report["decisions"] if row["track"] == "1.1"]

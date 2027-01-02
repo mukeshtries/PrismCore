@@ -195,7 +195,7 @@ ANALYSIS = dict(bottlenecks="b", opportunities="o", brief="b")
 
 
 def check_sessions(case, serve, provider, model, seen, shell, finish):
-    """An optimize round through a real CLI, paused in its middle and resumed.
+    """A multi-step optimize round through a real CLI, paused in its middle and resumed.
 
     The adapter's test says how its stand-in works: `seen(request)` is everything the model is shown, and
     `shell(command)` and `finish(**body)` are its two answers. `provider(server)` is the adapter.
@@ -207,37 +207,54 @@ def check_sessions(case, serve, provider, model, seen, shell, finish):
         if "write a brief that helps" in text:
             return finish(**ANALYSIS)
         told.append(text)
-        if len(told) == 6:
+        if len(told) == 7:
             threading.Thread(target=pause, args=(path,)).start()
         return [
             shell("echo '[5,5,4]' > candidate.json; echo ROUND-$((0+1))"),
             finish(summary="moved", change="round one"),
             shell("echo ROUND-$((1+1))"),
             finish(summary="nothing", change="round two"),
-            shell("echo '[5,5,3]' > candidate.json; echo LOOP-$((0+1))"),
+            shell("echo '[5,5,3]' > candidate.json; echo STEP-$((0+1))"),
+            finish(summary="step one", change="moved to [5,5,3]"),
             shell("sleep 60"),
-            finish(summary="tuned", change="five loops"),
+            shell("echo '[0,0,0]' > candidate.json"),
+            finish(summary="step two", change="worse edit undone"),
         ][len(told) - 1]
 
     with serve(respond) as server, rounds(3):
-        cfg = offline("solo", model=model, stall_rounds=1, speculative_grace=0)
+        cfg = offline(
+            "solo", model=model, stall_rounds=1, speculative_grace=0, optimize_steps=2, explore_fixes=0
+        )
         half = Run(path, cfg, demo(), provider(server)).execute()
-        case.assertEqual((half["stop"], len(half["trace"]), len(told)), ("paused", 2, 6))
+        case.assertEqual((half["stop"], len(half["trace"]), len(told)), ("paused", 2, 7))
         case.assertEqual([row["fault"] for row in half["held"]], ["interrupted"])
         report = Run.resume(path, provider=provider(server)).execute()
     case.assertEqual(getattr(server, "unexpected", []), [])
     case.assertEqual([row["kind"] for row in report["trace"]], ["explore", "explore", "optimize"])
     case.assertEqual((report["winner"]["artifact"], report["winner"]["score"]), ("[5,5,3]\n", 2.0))
-    # The second explorer is new. The optimizer remembers the first one, which made the best version, and
-    # after the pause it also remembers its own first loop.
-    marks = ("ROUND-1", "ROUND-2", "LOOP-1")
+    # The second explorer is new. The optimizer remembers the first one (which made the best version),
+    # and step 2 of optimize remembers both round 1 and step 1 across the pause.
+    marks = ("ROUND-1", "ROUND-2", "STEP-1")
     case.assertEqual(
         [[mark for mark in marks if mark in text] for text in told],
-        [[], ["ROUND-1"], [], ["ROUND-2"], ["ROUND-1"], ["ROUND-1", "LOOP-1"], ["ROUND-1", "LOOP-1"]],
+        [
+            [],
+            ["ROUND-1"],
+            [],
+            ["ROUND-2"],
+            ["ROUND-1"],
+            ["ROUND-1", "STEP-1"],
+            ["ROUND-1", "STEP-1"],
+            ["ROUND-1", "STEP-1"],
+            ["ROUND-1", "STEP-1"],
+        ],
     )
+    # Step 1 of optimize starts with round 1's result; step 2 starts with step 1's result.
+    case.assertIn("Last step result: score 3.0; kept.", told[4])
+    case.assertIn("Last step result: score 2.0; kept.", told[6])
     # A continued session is charged only for what it adds.
     store = Store(path)
     replies = [store.get(row["args"]["response"]) for op, row in store.read() if op == "reply"]
     spent = [sum(turn.get("input", 0) for turn in reply["turns"]) for reply in replies if reply["session"]]
-    case.assertEqual((len(spent), spent[:2], spent[3]), (4, [200, 200], 100))
+    case.assertEqual((len(spent), spent[:3], spent[4]), (5, [200, 200, 200], 200))
     case.assertEqual(report, audit(path))

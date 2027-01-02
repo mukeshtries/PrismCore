@@ -271,8 +271,8 @@ class Cursor(Cli):
         self.identity = "cursor-agent"
         self.account = {}
 
-    def prompt(self, request, work):
-        return super().prompt(request, work) + FORM + encode(schema(request.role))
+    def prompt(self, request, work, *, again=False):
+        return super().prompt(request, work, again=again) + FORM + encode(schema(request.role))
 
     def check_login(self, home):
         """Require a saved subscription login in a home of its own. Its tokens stay with the CLI."""

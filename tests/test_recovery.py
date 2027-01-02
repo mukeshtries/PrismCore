@@ -11,7 +11,7 @@ from prismcore.providers.base import Reply
 from prismcore.providers.scripted import Scripted
 from prismcore.runtime.engine import Run, audit, fork, pause
 from prismtrace.storage import Store
-from tests.support import decisions, edit, offline, records, reply, workspaces
+from tests.support import decisions, edit, offline, records, reply, rounds, workspaces
 
 
 def script(req, work, cancel):
@@ -30,7 +30,7 @@ class Recovery(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
         self.path = self.root / "run"
-        self.cfg = offline(k=2, depth=2, tokens=2500, parallel=4, stall_rounds=99)
+        self.cfg = offline(k=2, depth=2, tokens=6000, parallel=4, stall_rounds=99)
         self.provider = Scripted(script=script)
 
     def start(self, **kwargs):
@@ -45,7 +45,7 @@ class Recovery(unittest.TestCase):
             self.assertEqual(after[name], baseline[name])
         self.assertEqual(sum(row["reference"] is not None for row in after["trace"]), 3)
         # The pairing made before the pause reached the resumed worker's workspace.
-        paired = [w for w in workspaces(Store(self.path)) if w["reference"]]
+        paired = [w for w in workspaces(Store(self.path)) if w["reference"] and w["step"] == 1]
         self.assertEqual(len(paired), 3)
         for call in paired:
             self.assertEqual(call["files"]["reference/note.md"], "use the other approach")
@@ -109,7 +109,8 @@ class Recovery(unittest.TestCase):
         self.assertEqual(report, audit(self.path))
 
     def test_fork_and_identity(self):
-        original = self.start(pause_when=lambda s: len(s.trace) >= 4)
+        with rounds(1):
+            original = self.start()
         parent = (self.path / "events").read_bytes()
         child = self.root / "child"
         fork(self.path, child, tokens=900)
@@ -194,7 +195,8 @@ class Recovery(unittest.TestCase):
         self.assertEqual(after, audit(self.path))
 
     def test_fork_chains_and_manifest_identity(self):
-        self.start(pause_when=lambda state: len(state.trace) >= 4)
+        with rounds(1):
+            self.start()
         child = self.root / "branch"
         fork(self.path, child, tokens=900)
         result = Run.resume(child, provider=self.provider).execute()

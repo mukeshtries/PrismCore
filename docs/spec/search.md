@@ -12,27 +12,36 @@ Several tracks improve one candidate. Each track follows its own direction, and 
 
 ## A round
 
-A round is one agent in a private workspace, one official score and one attempt. It is an explore round or an optimize round, and every record of it says which.
+A round is made of steps driven by the harness, all in one shared agent session and workspace, and ends as one attempt with one result in the track's history. It is an explore round or an optimize round, and every record of it says which.
 
-- The agent edits the artifact file in place. When it stops, the file is read and the evaluator gives it the official score. The scores that the agent measured itself never count.
-- A file that a crashed agent had edited is scored as well.
-- The final message says what was tried, each score and what failed. Later rounds of the track read it.
-- Nothing limits a round but its prompt. That it tries one idea, or makes five loops, is an instruction to the agent, and the run does not check it.
-- A worse result never replaces the track's best. A cache hit still records an attempt. Never count an imported score as the track's own work.
+- On each step, the harness asks for one small job, the agent edits the artifact file in place and stops, and the harness scores the file with the real evaluator.
+- However much the agent does inside one call, it counts as one step.
+- Each new message starts with the result of the last step: its score or error, and whether it was kept or undone. The last step of a round is reported when that agent is next used, even if that is in a later round.
+- A file that a crashed agent had edited is scored as that step.
+- If a call is rejected or keeps failing, the round ends with what was kept and the normal switching rules decide what comes next.
+- A worse result never replaces the track's best. A cache hit still records the step. Never count an imported score as the track's own work.
 - The session of every worker is saved with its version. See [runtime](runtime.md#sessions).
 
 ### Explore
 
-A fresh agent picks one new idea along its track's direction, clearly different from the earlier attempts. It builds the idea and scores it with the task's scoring command. It may fix only that idea, and gives up after about three failed attempts. Then it stops, better or worse. It never starts a second idea, but may name one in its final message.
+A fresh agent is asked to build one new idea along its track's direction, clearly different from the earlier attempts, then stop and say what it did. Never start a second idea, though it may name one in its final message.
 
-Sometimes the idea is already chosen:
+- If the evaluator score beats the version this round is measured against, the harness ends the round.
+- Otherwise, the harness sends the score or error and asks the agent to fix this same idea, up to `explore_fixes` times (default 3 in `Config`), without undoing between fixes. Then the harness ends the round.
+- The result of the round is its best-scoring version.
+
+Sometimes the idea is already chosen, and follows the same steps:
 
 - In a combination round it is to combine the two candidates.
 - In an unfinished branch it is to continue that branch. A round that rewrote much of the file without beating the track's best opens a branch of `speculative_grace` more rounds, and a combination that did not beat it one of `combine_grace`. The branch ends when it beats the best, when its rounds are used up, or when a round changes nothing. The track then returns to its best.
 
 ### Optimize
 
-The agent that made the track's best version goes on in a copy of its session, so it remembers its work. The prompt asks for exactly five loops. In each one the agent makes one change, scores it, keeps it if the score is better, and undoes it if it is equal or worse. Then it stops.
+The agent that made the track's best version goes on in a copy of its session, so it remembers its work.
+
+- The harness asks for one small change `optimize_steps` times (default 5 in `Config`).
+- After each step: a better score is kept; an equal, worse or broken step is undone by restoring the exact last kept file before the next step.
+- After the final step the harness ends the round. The result is the last kept version.
 
 Two optimize rounds never run on the same version at the same time.
 
@@ -115,7 +124,6 @@ Only the token budget ends a run. Rounds already running finish and are scored. 
 | Combinations file | `context/combined.jsonl`, for a receiver only. One JSON object per earlier combination of its track, oldest first: the integration note, the score of the starting candidate, the score and status of the result, and whether it improved on the start. Empty before the first one. |
 | Feedback file | `context/feedback.json` with the starting candidate's score, status and per-instance feedback. |
 | Integration note | Written to `reference/note.md` and repeated in the prompt of the round. The receiver is told to call the two candidates OURS and OFFER, and the worker's prompt says which file is which. |
-| Scoring command | The prompt gives the task's `score` command. For a task without one it tells the agent to measure the score itself, in the same way every time. |
 | Outline | The prompt of an explore round lists the length of each code file and the line numbers of its parts. Code makes it from the files alone. |
 | Solo track | No direction. The prompt says so and the task statement stands alone. |
 | Summary and change | Whitespace is collapsed to one line. A missing or non-text value becomes empty. Length is never limited. |
@@ -127,8 +135,8 @@ Only the token budget ends a run. Rounds already running finish and are scored. 
 | Success as evidence | An outage and a failing call look the same from one call. Another call's success since the first failure points to the call. Another call starting to fail after the last success points to the provider, and the assignment is kept. |
 | Wait after a free failure | A track whose assignment ended on a rejected request or on the call failure limit waits before its next call. Retries and these waits share one doubling sequence per track, which a reply from the model resets. |
 | Retry backoff | Wait `backoff` seconds, then twice that, and so on, without waiting past the remaining outage. Neither a pause nor the end of a run waits for a pending retry. `backoff` and `outage` are required on a live run. A scripted run takes the scripted provider's values. |
-| Interrupted assignment | A pause, a crash and an infrastructure pause keep the workspace and the session, and the same round goes on with both. A final stop by an error scores a readable partial artifact as the export. |
-| Call workspace | `calls/<call>/work` in the run directory. Each try has its own directory beside it with the CLI home, login link, schema and catalog, removed when the try ends. All of it is removed when the call settles. |
+| Interrupted assignment | A pause, a crash and an infrastructure pause keep the workspace and the session, and resume continues at the same step. A final stop by an error scores a readable partial artifact as that step's export. |
+| Call workspace | `calls/<home>/work` in the run directory, shared across all steps of a worker round. Each try has its own directory beside it with the CLI home, login link, schema and catalog, removed when the try ends. All of it is removed when the round finishes. |
 | Stopping an agent | Kill the CLI's process group and the group of every process it started, read from the process table while the CLI is stopped. A process that left its group and lost its parent is not found. |
 | Export grace | `grace` seconds before active agents are interrupted on pause, default 0. The engine reads the configured value and has none of its own. |
 | Concurrent agent calls | One per track unless `parallel` is set. |

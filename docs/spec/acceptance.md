@@ -19,13 +19,16 @@ The offline test suite covers these requirements. Expected data lives in `tests/
 
 ## Rounds and switches
 
-- An explore round gets a fresh agent and a prompt with one idea: a new one, the chosen combination, or the unfinished branch. An optimize round gets the track's best version, a copy of the session that made it, and a prompt with exactly five loops. Neither prompt names a time limit.
+- An explore round gets a fresh agent and asks it to build one idea (a new one, the chosen combination, or the unfinished branch) and stop. If the step beats the round's base, the round ends; otherwise the harness sends the score or error and asks it to fix this same idea up to `explore_fixes` times without undoing between fixes, keeping the best-scoring version of the round.
+- An optimize round gets the track's best version and a copy of the session that made it, and runs `optimize_steps` single-change steps in one shared workspace and session. After each step, a better score is kept and an equal, worse or broken step is undone by restoring the exact last kept file. Neither prompt instructs the agent to count, loop, compare scores, keep, undo or decide when the round ends, nor names a time limit.
+- Even when a fake agent ignores the prompt and makes many changes in one call, optimize is still exactly 5 steps and explore is still at most 1 build and 3 fixes.
+- Each new message starts with the previous step's result (score or error, and kept or undone), including the last step of a round when that agent is next used in a later round.
 - Every track starts with explore rounds. After `stall_rounds` weak ones a track among the K best optimizes and every other one is redirected. An open branch and a waiting combination are finished first.
-- Optimize rounds repeat while they improve the track's best. The first one that does not, also one that the provider broke, leads to a redirect, and the track explores again. A single track goes back to exploring without a redirect.
+- Optimize rounds repeat while they improve the track's best. The first one that does not, also one that the provider broke without an improving edit, leads to a redirect, and the track explores again. A single track goes back to exploring without a redirect.
 - Two optimize rounds never run on one version at the same time. Offers wait until optimizing ends.
-- The agent of an optimize round remembers the round that made the version and nothing of other rounds. The saved session stays unchanged. Prove both with each real CLI, and that a continued session is charged only for what it adds.
-- A round of either kind that is paused, loses its connection or dies with its process goes on in the same workspace and session. Pause an optimize round after its first loop with each real CLI, and resume it.
-- PrismTrace shows the kind of every round, and its totals by kind match the report. An audit rebuilds runs with both kinds.
+- The agent of an optimize round remembers the round that made the version and nothing of other rounds. The saved session stays unchanged. Prove both with each real CLI, and that each continued step is charged only for what it adds.
+- A round of either kind that is paused (mid-step or between steps), loses its connection or dies with its process continues at the same step in the same workspace and session. Pause an optimize round mid-step with each real CLI and resume it.
+- PrismTrace shows the kind of every round and every step with its number, score, and kept or undone, and its totals by kind match the report. An audit rebuilds runs with both kinds.
 
 ## Workspaces and formatting
 

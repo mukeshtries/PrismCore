@@ -4,7 +4,7 @@ How a task is scored, what an assignment is, and how a run is charged, paused, r
 
 ## Task
 
-A task supplies a public statement, the initial candidate, the candidate's artifact filename, an optional artifact size limit, public support files and which of them belong to the statement, an optional command that scores a candidate inside a workspace, a metric with min or max, training instances, optional held-out instances, a final scoring rule and its evaluator. Every limit that applies to a candidate comes from the task. The framework holds none.
+A task supplies a public statement, the initial candidate, the candidate's artifact filename, an optional artifact size limit, public support files and which of them belong to the statement, a metric with min or max, training instances, optional held-out instances, a final scoring rule and its evaluator. Every limit that applies to a candidate comes from the task. The framework holds none.
 
 A task file may reference other files and use `${NAME}` variables, so it can point at a local checkout without copying it. `PYTHON` and `PYTHON_PREFIX` default to the running interpreter.
 
@@ -26,20 +26,20 @@ The task defines its evaluator: the entry command of a trusted driver, the evalu
 
 An assignment names an idle owned track, initial or evaluated parent, optional references and instruction. Its settings come from recorded configuration. Deliver changes at assignment boundaries. Record evaluation events and an assignment stop with reason and best export.
 
-Every model call is a request with a role, actor, round, prompt, files keyed by relative path, the artifact path to collect and whether it is an agent call. The state machine builds requests deterministically from the log. A provider writes the files into the call's directory in the run, runs the call and collects the artifact. It never holds a run or evaluator handle.
+Every model call is a request with a role, actor, round, step, prompt, files keyed by relative path, the artifact path to collect and whether it is an agent call. The state machine builds requests deterministically from the log. A provider writes the files into the round's directory in the run, runs the call and collects the artifact. It never holds a run or evaluator handle.
 
-An assignment may take several tries. The workspace and the session of a worker belong to the assignment: they stay, with what was added to them, until the call settles. Everything else belongs to one try and is new each time: the CLI home, the login link, the output schema and the model catalog. Log every try after the first as a retry event, so a crash during a retry is charged like any other interrupted call.
+A worker round runs one or more steps in one shared workspace and session (`calls/<home>`), and each step may take several tries if interrupted or retried. Everything else belongs to one try and is new each time: the CLI home, the login link, the output schema and the model catalog. Log every step as its own `start`, `reply` and `settle` sequence, and every retry as a `retry` event, so pause, resume, replay, audit and fork work at step granularity.
 
 ### Sessions
 
-The session is the CLI's own record of a conversation. Save the one of every worker, so that an optimize round can go on with the agent that made a version.
+The session is the CLI's own record of a conversation. Save the one of every worker, so that subsequent steps of the round and later optimize rounds can go on with the same agent.
 
-- A worker's session is kept in `calls/<call>/session`, beside the workspace, where the agent's commands cannot reach it. The CLI's own session folder is a link to it. Every other call saves none.
-- When the call ends, store the files as one blob. The candidate and the reply name it by its digest.
-- An optimize round gets a copy. The saved session never changes, so several rounds can start from the same one.
-- A retry or a resume of a round of either kind goes on in that round's own session, with everything the earlier tries added. So an explore round keeps its idea, and an optimize round knows which loops it has done.
-- Charge a continued session only for what it adds. Codex and Claude Code report the total of the whole session, so read the earlier total from the session's files and subtract it.
-- The start of an optimize round records the digest of its session. A run whose saved session is missing stops with an error instead of starting a fresh agent.
+- A worker's session is kept in `calls/<home>/session`, beside the workspace, where the agent's commands cannot reach it. The CLI's own session folder is a link to it. Every other call saves none.
+- When each step ends, store the files as one blob. The candidate and the reply name it by its digest.
+- An optimize round gets a copy of the session that made the track's best version. The saved session never changes, so several rounds can start from the same one.
+- All steps of a round, and any retry or resume of a step, go on in that round's own workspace and session. Resume continues at the same step.
+- Charge each step and each continued session only for the tokens it adds. Codex and Claude Code report the total of the whole session, so read the earlier total from the session's files and subtract it.
+- The start of an optimize round and of every follow-up step records the digest of its session. A run whose saved session is missing stops with an error instead of starting a fresh agent.
 
 ### Failure classes
 
@@ -54,7 +54,7 @@ The session is the CLI's own record of a conversation. Save the one of every wor
 
 A held assignment does not advance the round, enter the track's history, or consume a pending combination or batch of offers.
 
-Ending an assignment depends on its role. A worker's edited artifact is scored. Without an edit, record a failed attempt with the real reason. A receiver batch changes nothing and is logged with the reason. A direction call never ends this way, because no track can run without it: it stays held and the run pauses with the reason. Only unusable output from a direction call stops the run, with `invalid_direction`.
+Ending a step or assignment depends on its role. For a worker step, an edited artifact is scored as that step; if the call was rejected or reached `call_failures`, the round ends with what was kept (after scoring any edit) and the normal switching rules decide what comes next. Without an edit on explore step 1, record a failed attempt with the real reason. A receiver batch changes nothing and is logged with the reason. A direction call never ends this way, because no track can run without it: it stays held and the run pauses with the reason. Only unusable output from a direction call stops the run, with `invalid_direction`.
 
 ### One failing call and a provider outage
 
@@ -85,12 +85,12 @@ Isolation combines private directories, one standard instruction and an observat
 
 ## Lifecycle
 
-The state decides how a segment ends, in one place and from the log alone. While any assignment is held the segment can only end as paused, whatever budget is spent or error is recorded, and the report lists each held assignment with its reason. Otherwise the reason is a recorded error, then a spent budget, then a requested pause. Every reason produces a report.
+The state decides how a segment ends, in one place and from the log alone. While any assignment is held or any multi-step round is open, the segment can only end as paused, and the report lists each held assignment with its reason. Otherwise the reason is a recorded error, then a spent budget, then a requested pause. Every reason produces a report. When the token budget is spent or an error occurs, idle open rounds between steps close with what they have kept so the run ends cleanly.
 
-Resume finishes the held assignments first, also when no new work may start, and then ends with the real reason. After an error a held call is not started again. Its workspace is read as it is, and an edited file is its export.
+Resume finishes the held assignments and open rounds first, continuing at the same step. After an error a held call is not started again. Its workspace is read as it is, and an edited file is scored as that step.
 
-Pause or stop interrupts active agents after the configured grace. The grace has no fixed value in the engine. Interrupting an agent also stops every command it started. Let outstanding evaluations settle. After a pause or a crash, resume restarts the same assignment: the same round, parent, combination or batch of offers, the partly edited workspace and the same session. A half-finished file is not scored as that round's attempt. Only when an error ends the run is the partial file scored as the export. Resume by validating identity and reconciling pending evaluation IDs with the evaluator journal before continuing. Avoid duplicate charges, lost decisions or repeated direction generation. Refuse environment or search-method changes, which include the topology, the seed and the harness. Other identity differences need explicit recorded approval, including runtime, model, effort and coordination changes. A live run requires an explicit task and never falls back to the demo task.
+Pause or stop interrupts active agents after the configured grace. The grace has no fixed value in the engine. Interrupting an agent also stops every command it started. Let outstanding evaluations settle. After a pause or a crash, resume restarts at the same step: the same round, parent, combination or batch of offers, the shared workspace and session. A half-finished file is not scored as that step's result. Only when an error ends the run is the partial file scored as the export. Resume by validating identity and reconciling pending evaluation IDs with the evaluator journal before continuing. Avoid duplicate charges, lost decisions or repeated direction generation. Refuse environment or search-method changes, which include the topology, the seed and the harness. Other identity differences need explicit recorded approval, including runtime, model, effort and coordination changes. A live run requires an explicit task and never falls back to the demo task.
 
-Fork only at a clean boundary with no running assignment or incomplete wake. Retain the prefix, separately report inherited usage, and start a fresh budget. The saved sessions are copied with the prefix. Other settings of the search may change. The parent stays unchanged.
+Fork only at a clean boundary with no running assignment, open round or incomplete wake. Retain the prefix, separately report inherited usage, and start a fresh budget. The saved sessions are copied with the prefix. Other settings of the search may change. The parent stays unchanged.
 
 A read-only audit must validate sequence and artifact integrity, rebuild every request and compare its prompt and file manifest with the stored blobs, rebuild state and winner, and reconcile evaluation IDs and charges against the evaluator journal. It repeats the access audit and reports the same findings. No model or evaluator calls during replay.

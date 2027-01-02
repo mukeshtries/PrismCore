@@ -64,16 +64,18 @@ The framework has no limit on tracks, K, depth, prompt size or artifact size. An
 
 ## Rounds
 
-A track runs one round at a time, and every round gets one official score. The report and the stage files say which kind it was.
+A track runs one round at a time, and the harness drives each round step by step in one shared workspace and session. On every step, the harness asks for one small job, the agent does it and stops, and the harness scores the file with the real evaluator. Each new message starts with the previous step's score or error and whether it was kept or undone (including the last step of a previous round when that agent is next used). Every round still records one attempt with one result in the track's history.
 
-| Kind | Agent | What it does |
+| Kind | Agent | What the harness runs |
 |---|---|---|
-| `explore` | A fresh one | Picks one new idea along the track's direction, builds it, scores it, and stops, better or worse. In a combination round the idea is combining two candidates, and in an unfinished branch it is continuing that branch |
-| `optimize` | The one that made the track's best version, in a copy of its session | Five loops: one change, score it, keep it if it is better, undo it if it is equal or worse |
+| `explore` | A fresh one | Step 1 builds one new idea (or the chosen combination, or the unfinished branch). If the score beats the version the round is measured against, the round ends. Otherwise the harness sends the score or error and asks to fix this same idea up to `explore_fixes` times (default 3) without undoing between fixes, then ends the round with the best-scoring version of the round |
+| `optimize` | The one that made the track's best version, in a copy of its session | `optimize_steps` single-change steps (default 5). After each step, a better score is kept; an equal, worse or broken step is undone by restoring the exact last kept file. After step 5 the round ends with the last kept version |
+
+`optimize_steps` (default 5) and `explore_fixes` (default 3) live in `Config` next to `stall_rounds` (settable via `--config`, with no CLI flags).
 
 A track explores until `--stall-rounds` weak rounds in a row. If its best is then among the K best tracks it optimizes, as long as each optimize round improves that best. Otherwise, and after an optimize round without an improvement, it gets a new direction and explores again. A single track goes back to exploring.
 
-The prompt tells the agent when to stop. Nothing in the run enforces it, and a round has no time or step limit.
+However much an agent does inside one call, it counts as one step. Only the token budget ends a run.
 
 ## Workspaces
 
@@ -90,9 +92,9 @@ Every agent works in a fresh private directory. No candidate is inlined in a pro
 
 A receiver ignores an offer or combines it. An offer whose code its track has already seen never reaches it, and the report counts these as `repeated_offers`. At most half the tracks can build on the same original candidate. A track beyond that can still combine with it, but starts from its own best, and the report marks that decision `limited`.
 
-The prompt of an explore round lists the line numbers of each part of the code, so that the worker need not read whole files. Both prompts give the task's `score` command.
+The prompt of an explore round lists the line numbers of each part of the code, so that the worker need not read whole files.
 
-The worker edits the artifact file in place and ends with a message that says what it tried, each score and what failed. The file is read after the call ends and scored. A long or multi-line summary is normalized. A missing, unreadable or oversized artifact is recorded as a failed attempt with the exact reason, which the next round sees in `context/attempts.jsonl`.
+The worker edits the artifact file in place and ends with a short message saying what it did. The file is read after each step ends and scored by the evaluator. A long or multi-line summary is normalized. A missing, unreadable or oversized artifact is recorded as a failed step with the exact reason, which the next step (or next round in `context/attempts.jsonl`) reads.
 
 Tool use is normal and recorded with each reply. At the end of each segment the access audit lists every recorded command that named a path or URL outside its workspace or was denied by the sandbox, with the command as evidence. It is a report only. It reads command text, so it can list a path that was only mentioned and miss one that was computed.
 
@@ -114,9 +116,9 @@ When a run ends or pauses, it writes these files to `<run>/prismtrace/`. After a
 | File | Records |
 |---|---|
 | `directions` | One per attempt with the track's best so far. `tracks` has totals and the direction. `similarity` compares the bests of every two tracks at each exchange |
-| `worker_rounds` | One per attempt: its `kind` (explore or optimize), parent, reference, score change, `gain`, `cost` and `progress` (weak, ordinary or breakthrough), lines changed, whether the artifact is the parent's or an earlier candidate's |
-| `worker_behaviour` | One per try: the `kind` of its round, commands, tool events, input and thinking tokens, versions, final state, and whether it was interrupted |
-| `parent_selection` | One per worker call: the `kind` of its round, the parent, how often the track has used it, and rounds in a row without a gain. `parents` has totals |
+| `worker_rounds` | One per attempt: its `kind` (explore or optimize), parent, reference, score change, `gain`, `cost` and `progress` (weak, ordinary or breakthrough), lines changed, whether the artifact is the parent's or an earlier candidate's, and `steps` listing every step with its number, score, status and `kept` or `undone` |
+| `worker_behaviour` | One per try: the `kind` of its round, `step`, `score`, `kept`/`undone`, commands, tool events, input and thinking tokens, versions, final state, and whether it was interrupted |
+| `parent_selection` | One per round: the `kind` of its round, the parent, how often the track has used it, and rounds in a row without a gain. `parents` has totals |
 | `exchanges` | One per offered slot: what caused the exchange (`trigger`: weak or breakthrough), own best, offer, action, the receiver's reason and note, whether the track was offered the same candidate before, and the score of the round that followed. `unserved` lists offers no receiver saw, and `dropped` counts those left out because the track had already seen the same code |
 | `evaluator` | One per evaluation with its instance scores and times. `instances` has the range of each training instance. `noise` is the spread of the final repeats, null with fewer than two |
 | `budget` | One per charged try, with totals by role and track and the tokens spent since the last improvement. `model_calls` lists the usage of each model call in the try, null when the agent reports only totals, as Codex and Claude Code do |
@@ -151,7 +153,7 @@ prismcore resume runs/branch
 prismcore audit runs/branch
 ```
 
-Pause closes admission and interrupts active agents after `--grace` seconds, with the commands they started. The default is 0 for a live run and one second for a scripted run. Admitted evaluations settle. A half-finished file is not scored as that round's attempt. A run with an unfinished call always ends as paused, even when its budget is spent, and resume finishes that call before the run ends. Resume goes on with the same round, of either kind, in its partly edited workspace and its own session, preserves pending combinations and reconciles durable evaluation IDs. An interrupted call is charged from its real elapsed time. An evaluation interrupted before its result was recorded has a charged infrastructure failure. A fork requires a clean boundary with no open wake or pairing. It copies the prefix, starts a fresh budget and records inherited totals separately.
+Pause closes admission and interrupts active agents after `--grace` seconds, with the commands they started. The default is 0 for a live run and one second for a scripted run. Admitted evaluations settle. A half-finished file is not scored as that step's result. A run with an unfinished call or an open multi-step round always ends as paused, and resume continues at the same step in the same workspace and session, preserves pending combinations and reconciles durable evaluation IDs. An interrupted call is charged from its real elapsed time. An evaluation interrupted before its result was recorded has a charged infrastructure failure. A fork requires a clean boundary with no open wake, open round or pairing. It copies the prefix, starts a fresh budget and records inherited totals separately.
 
 ## New task
 
@@ -170,7 +172,6 @@ A task file is a JSON object.
 | `artifact_bytes` | Optional size limit for a candidate |
 | `support` | Optional public files placed in every worker and receiver workspace, keyed by relative path |
 | `statement` | The names of the support files that belong to the task statement. Direction calls get their text in the prompt. Required, possibly as `[]`, for a task with support files in a run with several tracks. List what is needed to understand the problem, not test or checking scripts |
-| `score` | Optional command, a list of strings, that an agent runs in its workspace to score the candidate. It prints the score as its last line and fails when the candidate is not valid. Both kinds of round use it, and without one each agent has to measure the score itself. It should take well under a second, and it never replaces the evaluator |
 | `metric` | `min` or `max` |
 | `training`, `heldout` | Instances. Held-out instances never reach an agent |
 | `repeats` | Independent final scoring repeats |

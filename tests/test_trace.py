@@ -115,7 +115,7 @@ class Stages(Case):
         return report
 
     def test_by_hand(self):
-        self.start()
+        self.start(explore_fixes=0)
         self.assertEqual({(f["stop"], f["metric"]) for f in self.files.values()}, {("tokens", "min")})
         # The analysis costs 60, the root 100, a round 100 and a decision 20.
         self.assertEqual(
@@ -599,8 +599,10 @@ class Kill(Case):
     def test_during_scoring(self):
         self.kill("scoring")
         self.resume()
+        # Step 1 was cut off during scoring (infrastructure), so the round continued to fix step 2 ([4,0,0]).
         self.assertEqual(
-            [text for _, _, text in versions(self.path)], ["[1,0,0]", "[2,0,0]", "[3,0,0]", "[5,0,0]"]
+            [text for _, _, text in versions(self.path)],
+            ["[1,0,0]", "[2,0,0]", "[3,0,0]", "[4,0,0]", "[5,0,0]"],
         )
         rows = {row["evaluation"]: row for row in self.files["evaluator"]["records"]}
         self.assertEqual(len(rows), len(self.files["evaluator"]["records"]))
@@ -690,7 +692,8 @@ class Unchanged(Case):
         self.assertEqual(audit(self.path), report)
 
     def test_fork_copies_the_trace(self):
-        Run(self.path, offline(), demo()).execute()
+        with rounds(1):
+            Run(self.path, offline(), demo()).execute()
         branch = self.root / "branch"
         fork(self.path, branch, tokens=2000)
         self.assertEqual(trace.read(branch), trace.read(self.path))

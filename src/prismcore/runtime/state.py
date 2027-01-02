@@ -1,6 +1,6 @@
 """The state machine shared by execution and read-only replay."""
 
-from dataclasses import asdict
+from dataclasses import asdict, dataclass, field
 from math import isfinite
 
 from prismtrace.serialization import digest
@@ -12,12 +12,45 @@ from ..orchestration.policy import BREAKTHROUGH, REDIRECT, Policy
 from ..orchestration.search import Candidate, Track, Tree, better, decide, family, gained
 from ..providers.base import ANSWERED, HELD, Reply, fault_of
 from ..workers.protocol import EXPLORE, OPTIMIZE, directions, text, validate_recon, validate_redirect
-from ..workers.worker import Context, Worker
+from ..workers.worker import Context, Worker, step_error
 from . import access
 from .accounting import Budget
 
 ROLES = ("recon", "root", "group", "worker", "receiver", "redirect")
 DIRECTORS = ("root", "group")
+
+
+@dataclass
+class OpenRound:
+    """State of one in-progress multi-step worker round on a track."""
+
+    track: str
+    round: int
+    kind: str
+    home: str
+    parent: Candidate
+    base: Candidate
+    reference: Candidate | None
+    note: str | None
+    step: int
+    max_steps: int
+    kept_artifact: str | None
+    kept_score: float | None
+    kept_status: str | None
+    kept_feedback: list
+    kept_eid: str | None
+    kept_label: str | None
+    kept_summary: str
+    kept_change: str
+    before_artifact: str
+    session: str | None
+    last_step: dict | None
+    last_feedback: list
+    summaries: list = field(default_factory=list)
+    changes: list = field(default_factory=list)
+    in_flight: bool = True
+    abort: bool = False
+    given: dict = field(default_factory=dict)
 
 
 def tally():
@@ -52,6 +85,7 @@ class State:
         self.worker = worker or Worker(Context(self.task))
         self.directions = {}
         self.tracks = {}
+        self.open_rounds = {}
         self.active = {}
         self.held = {}
         # Per unfinished call: its last failure, how many transient ones in a row, and when they began.
@@ -143,9 +177,8 @@ class State:
             building.append(track.pair[0])
         if self.policy.in_speculative(track.name):
             building.append(self.policy.speculative[track.name].candidate)
-        assignments = [row[:2] for row in (*self.active.values(), *self.held.values())]
-        assignments += [row[1:3] for row in self.pending.values()]
-        building += [parent for request, parent in assignments if parent and request.actor == track.name]
+        if track.name in self.open_rounds:
+            building.append(self.open_rounds[track.name].parent)
         found = {family(self.candidates, candidate) for candidate in building}
         for name, claimed, _ in self.claims.values():
             if name == track.name:
@@ -179,6 +212,9 @@ class State:
                 ]
             return []
         ready = []
+        continuing = [self.tracks[name] for name, r in self.open_rounds.items() if not r.in_flight]
+        for t in self.policy.order(continuing, self.tracks):
+            ready.append(("worker", t.name))
         for t in self.policy.order([t for t in self.tracks.values() if not t.busy], self.tracks):
             turn = self.turn(t)
             if turn == REDIRECT:
@@ -191,10 +227,8 @@ class State:
         return ready
 
     def turn(self, track):
-        """What the policy has the track do next. An optimize round counts as running until it is scored."""
-        assignments = [row[:2] for row in (*self.active.values(), *self.held.values())]
-        assignments += [row[1:3] for row in self.pending.values()]
-        running = {parent.artifact for request, parent in assignments if request.kind == OPTIMIZE}
+        """What the policy has the track do next. An optimize round counts as running until it ends."""
+        running = {r.parent.artifact for r in self.open_rounds.values() if r.kind == OPTIMIZE}
         return self.policy.turn(track, self.tracks, running)
 
     def waits(self, track):
@@ -227,6 +261,7 @@ class State:
             raise ValueError("invalid assignment admission")
         context = self.worker.context
         parent = ref = batch = node = time = None
+        home = call
         if role == "recon":
             limits = (self.task.evaluator or {}).get("limits")
             request = context.recon(limits)
@@ -252,12 +287,73 @@ class State:
                 request = context.redirect(
                     t, batch, self.metric, self.tracks, self.policy.ideas, self.analysis
                 )
+            elif actor in self.open_rounds:
+                open_round = self.open_rounds[actor]
+                if open_round.in_flight:
+                    raise ValueError("invalid assignment admission")
+                open_round.step += 1
+                open_round.in_flight = True
+                if open_round.kind == OPTIMIZE:
+                    open_round.before_artifact = open_round.kept_artifact
+                request = self.worker.next_step(t, open_round)
+                if request.session and not self.store.holds(request.session):
+                    raise ValueError(f"the saved session of {open_round.parent.id} is missing")
+                open_round.given.update(request.files)
+                if open_round.kind == EXPLORE:
+                    open_round.given[self.task.artifact] = open_round.before_artifact
+                parent, ref, home = open_round.parent, open_round.reference, open_round.home
             else:
+                kind = self.turn(t)
                 request, parent, ref = self.worker.assignment(
-                    t, self.candidates, self.policy, self.turn(t), self.analysis
+                    t, self.candidates, self.policy, kind, self.analysis
                 )
+                note = request.files.get("reference/note.md")
                 if request.session and not self.store.holds(request.session):
                     raise ValueError(f"the saved session of {parent.id} is missing")
+                base = t.best if better(self.metric, t.best.score, parent.score) else parent
+                if kind == OPTIMIZE:
+                    kept = dict(
+                        kept_artifact=parent.artifact,
+                        kept_score=parent.score,
+                        kept_status=parent.status,
+                        kept_feedback=parent.feedback,
+                        kept_eid=parent.evaluation,
+                        kept_label=parent.id,
+                        kept_summary=parent.summary,
+                        kept_change=parent.change,
+                    )
+                    max_steps = self.cfg.optimize_steps
+                else:
+                    kept = dict(
+                        kept_artifact=None,
+                        kept_score=None,
+                        kept_status=None,
+                        kept_feedback=[],
+                        kept_eid=None,
+                        kept_label=None,
+                        kept_summary="",
+                        kept_change="",
+                    )
+                    max_steps = 1 + self.cfg.explore_fixes
+                self.open_rounds[actor] = OpenRound(
+                    track=actor,
+                    round=request.round,
+                    kind=kind,
+                    home=call,
+                    parent=parent,
+                    base=base,
+                    reference=ref,
+                    note=note,
+                    step=1,
+                    max_steps=max_steps,
+                    before_artifact=parent.artifact,
+                    session=request.session,
+                    last_step=None,
+                    last_feedback=parent.feedback,
+                    given=dict(request.files),
+                    **kept,
+                )
+                home = call
             t.busy = True
         self.active[call] = (request, parent, ref, batch, node, time)
         # The manifest lets replay rebuild this request and compare every file with what was stored.
@@ -271,6 +367,8 @@ class State:
             actor=actor,
             round=request.round,
             kind=request.kind,
+            step=request.step,
+            home=home,
             session=request.session,
             parent=parent and parent.id,
             reference=ref and ref.id,
@@ -284,7 +382,9 @@ class State:
         assignment = self.held.pop(call)
         self.active[call] = assignment
         request = assignment[0]
-        return dict(role=request.role, actor=request.actor, round=request.round, began=began)
+        return dict(
+            role=request.role, actor=request.actor, round=request.round, step=request.step, began=began
+        )
 
     def charge(self, call, request, reply):
         role = request.role
@@ -323,12 +423,12 @@ class State:
             dict(call=call, actor=request.actor, role=request.role, workspace=result.workspace, events=events)
         )
 
-    def proposal(self, request, parent, result):
+    def proposal(self, request, before_artifact, result):
         """The candidate a worker left behind, or the exact reason there is none to evaluate."""
         if result.artifact is None:
             missing = result.artifact_error or "no artifact was collected"
             return None, f"{result.error}, and {missing}" if result.error else missing
-        if result.error and result.artifact == parent.artifact:
+        if result.error and result.artifact == before_artifact:
             return None, f"{result.error}, and {request.artifact} was left unchanged"
         if not self.task.fits(result.artifact):
             size = len(result.artifact.encode())
@@ -453,27 +553,121 @@ class State:
             effect["limited"] = limited
             self.decided(track, request.round, time, effect["status"], rows, effect.get("reason"), limited)
         else:
-            artifact, reason = self.proposal(request, parent, result)
+            r = self.open_rounds[actor]
+            if result.session:
+                r.session = result.session
+            artifact, reason = self.proposal(request, r.before_artifact, result)
             body = result.body if isinstance(result.body, dict) else {}
+            abort = fault in ("request", "transient")
             if reason is None:
                 eid = f"proposal-{call}"
                 # An agent that crashed left no summary. The next one should know why.
                 notes = text(body.get("summary")) or result.error, text(body.get("change"))
-                self.pending[eid] = (artifact, request, parent, ref, notes, result.session)
+                if abort:
+                    r.abort = True
+                self.pending[eid] = (artifact, request, actor, notes, result.session)
                 effect.update(evaluation=eid, artifact=self.blob(artifact))
             else:
-                # The reason becomes the attempt's summary, so the next round's worker reads it.
                 status = "provider_error" if failed else "protocol_error"
                 effect.update(status=status, reason=reason)
-                effect["stop"] = self.record(
-                    request, parent, ref, None, None, status, reason, "", [], None, result.session
+                r.last_feedback = []
+                step_result = dict(
+                    step=r.step,
+                    score=None,
+                    status=status,
+                    kept=False,
+                    restored=r.kind == OPTIMIZE,
+                    kept_score=r.kept_score,
+                    error=reason,
                 )
+                r.last_step = step_result
+                effect["step_result"] = step_result
+                ending = abort or r.step >= r.max_steps or bool(self.budget.stop or self.error)
+                if ending:
+                    effect["stop"] = self.finish_round(actor, fallback_status=status, fallback_reason=reason)
+                    effect["closed_home"] = r.home
+                else:
+                    r.in_flight = False
+        if self.budget.stop or self.error:
+            closed = self.close_idle_rounds()
+            if closed:
+                effect["closed"] = closed
         return effect
 
-    def record(self, req, parent, ref, code, score, status, summary, change, feedback, eid, session):
-        t = self.tracks[req.actor]
+    def close_idle_rounds(self):
+        """Close any open rounds that are between steps when the run can no longer start new steps."""
+        closed = []
+        for actor in sorted(list(self.open_rounds)):
+            r = self.open_rounds[actor]
+            if not r.in_flight:
+                home = r.home
+                closed.append((home, self.finish_round(actor)))
+        return closed
+
+    def finish_round(self, actor, *, fallback_status="provider_error", fallback_reason="round failed"):
+        r = self.open_rounds.pop(actor)
+        if r.kept_artifact is not None:
+            code = r.kept_artifact
+            score = r.kept_score
+            status = r.kept_status
+            feedback = r.kept_feedback
+            eid = r.kept_eid
+            summary = r.kept_summary or (r.summaries[-1] if r.summaries else "")
+            if len(r.changes) == 1:
+                change = r.changes[0][1]
+            elif r.changes:
+                change = "; ".join(f"Step {n}: {c}" for n, c in r.changes)
+            else:
+                change = r.kept_change
+        else:
+            code = None
+            score = None
+            status = fallback_status
+            feedback = []
+            eid = None
+            summary = fallback_reason
+            change = ""
+        return self.record(
+            actor,
+            r.round,
+            r.kind,
+            r.home,
+            r.parent,
+            r.reference,
+            r.note,
+            code,
+            score,
+            status,
+            summary,
+            change,
+            feedback,
+            eid,
+            r.session,
+            r.last_step,
+        )
+
+    def record(
+        self,
+        actor,
+        round_number,
+        kind,
+        home,
+        parent,
+        ref,
+        note,
+        code,
+        score,
+        status,
+        summary,
+        change,
+        feedback,
+        eid,
+        session,
+        last_step,
+    ):
+        t = self.tracks[actor]
         t.busy = False
-        cid = f"{req.actor}:{req.round}"
+        cid = f"{actor}:{round_number}"
         # A round that goes on with an unfinished branch has to beat the track's best, not the branch.
         base = t.best if better(self.metric, t.best.score, parent.score) else parent
         cost, t.cost = t.cost, 0
@@ -481,7 +675,7 @@ class State:
             cid,
             code or "",
             score,
-            req.actor,
+            actor,
             t.direction,
             summary,
             change,
@@ -492,14 +686,15 @@ class State:
             eid,
             base.id,
             gained(self.metric, score, base.score),
-            req.kind,
+            kind,
             session or None,
+            last_step,
         )
         self.candidates[cid] = candidate
         if ref is not None:
             t.combined.append(
                 dict(
-                    note=req.files["reference/note.md"],
+                    note=note,
                     start_score=parent.score,
                     score=score,
                     status=status,
@@ -520,7 +715,7 @@ class State:
             self.best = candidate
         row = dict(
             id=cid,
-            kind=req.kind,
+            kind=kind,
             parent=parent.id,
             reference=ref and ref.id,
             score=score,
@@ -536,6 +731,9 @@ class State:
         self.trace.append(row)
         return dict(
             reason=status,
+            home=home,
+            artifact=self.blob(code) if code is not None else None,
+            evaluation=eid,
             export=t.best.id if t.best.score is not None else None,
             attempt=row,
             triggered=self.cross(),
@@ -589,7 +787,7 @@ class State:
                 raise ValueError("invalid final repeat")
             artifact = self.best.artifact
         else:
-            artifact, req, parent, ref, notes, session = self.pending.pop(eid)
+            artifact, req, actor, notes, session = self.pending.pop(eid)
         final = eid.startswith("final-")
         split = "heldout" if final and self.task.heldout else "training"
         repeat = (self.segment - 1) * self.task.repeats + len(self.final) if final else None
@@ -619,19 +817,85 @@ class State:
         else:
             if entry["charge"]:
                 self.unique.add(entry["key"])
-            effect["stop"] = self.record(
-                req, parent, ref, artifact, score, status, *notes, feedback, eid, session
-            )
+            r = self.open_rounds[actor]
+            if session:
+                r.session = session
+            r.before_artifact = artifact
+            r.last_feedback = feedback
+            summary, change = notes
+            if summary:
+                r.summaries.append(summary)
+            if change:
+                r.changes.append((r.step, change))
+            err = step_error(status, feedback)
+            if r.kind == OPTIMIZE:
+                kept = status == "ok" and better(self.metric, score, r.kept_score)
+                if kept:
+                    r.kept_artifact = artifact
+                    r.kept_score = score
+                    r.kept_status = status
+                    r.kept_feedback = feedback
+                    r.kept_eid = eid
+                    r.kept_label = f"{actor}:{r.round}.{r.step}"
+                    r.kept_summary = summary
+                    r.kept_change = change
+                step_result = dict(
+                    step=r.step,
+                    score=score,
+                    status=status,
+                    kept=kept,
+                    restored=not kept,
+                    kept_score=r.kept_score,
+                    error=err,
+                )
+                r.last_step = step_result
+                ending = r.step >= r.max_steps or r.abort or bool(self.budget.stop or self.error)
+            else:
+                is_best = r.kept_artifact is None or (
+                    status == "ok" and better(self.metric, score, r.kept_score)
+                )
+                if is_best:
+                    r.kept_artifact = artifact
+                    r.kept_score = score
+                    r.kept_status = status
+                    r.kept_feedback = feedback
+                    r.kept_eid = eid
+                    r.kept_label = f"{actor}:{r.round}.{r.step}"
+                    r.kept_summary = summary
+                    r.kept_change = change
+                beat_base = status == "ok" and better(self.metric, score, r.base.score)
+                ending = beat_base or r.step >= r.max_steps or r.abort or bool(self.budget.stop or self.error)
+                kept = True if not ending else is_best
+                step_result = dict(
+                    step=r.step,
+                    score=score,
+                    status=status,
+                    kept=kept,
+                    restored=ending and not is_best,
+                    kept_score=r.kept_score,
+                    error=err,
+                )
+                r.last_step = step_result
+            effect["step_result"] = step_result
+            if ending:
+                effect["stop"] = self.finish_round(actor)
+                effect["closed_home"] = r.home
+            else:
+                r.in_flight = False
+            if self.budget.stop or self.error:
+                closed = self.close_idle_rounds()
+                if closed:
+                    effect["closed"] = closed
         return effect
 
     def ending(self):
         """Why the segment ends. This is the only place that decides it.
 
-        Only an error or the token budget ends a run. Anything else is a pause. A held assignment is
-        unfinished work, so a segment that has one can only pause. Resume finishes the assignment, and
-        the run then ends with the reason that applies.
+        Only an error or the token budget ends a run. Anything else is a pause. A held assignment or an
+        open multi-step round is unfinished work, so a segment that has one can only pause. Resume
+        finishes it, and the run then ends with the reason that applies.
         """
-        return "paused" if self.held else self.error or self.budget.stop or "paused"
+        return "paused" if (self.held or self.open_rounds) else self.error or self.budget.stop or "paused"
 
     def boundary(self, elapsed, intact=True):
         if self.active or self.pending:
@@ -665,6 +929,7 @@ class State:
                 role=request.role,
                 actor=request.actor,
                 round=request.round,
+                step=request.step,
                 fault=self.failures[call]["fault"],
                 reason=self.failures[call]["reason"],
                 failures=self.failures[call]["count"],
@@ -741,6 +1006,7 @@ class State:
         if self.best and not self.tampered:
             winner = asdict(self.best)
             winner.pop("feedback")
+            winner.pop("last_step")
             ancestors = {}
             todo = [self.best.id]
             while todo:

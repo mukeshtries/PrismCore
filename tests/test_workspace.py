@@ -79,7 +79,7 @@ class Workspaces(unittest.TestCase):
             return Run(self.root / name, cfg, job, Scripted(cfg.seed, script), **args).execute()
 
     def test_a_run_keeps_its_tracks_isolated(self):
-        cfg = offline(tokens=30_000, ordered=False, stall_rounds=99)
+        cfg = offline(tokens=45_000, ordered=False, stall_rounds=99)
         report = self.start(cfg, uneven, task())
         self.assertEqual(report["stop"], "tokens")
         self.assertEqual(len(report["actors"]), 5 + 9)
@@ -117,7 +117,7 @@ class Workspaces(unittest.TestCase):
         self.assertEqual(len(allowed), 9)
 
     def test_large_candidates_pass_through_an_exchange(self):
-        report = self.start(offline(tokens=12_000, stall_rounds=99), uneven, task(padding=110_000))
+        report = self.start(offline(tokens=24_000, stall_rounds=99), uneven, task(padding=110_000))
         self.assertEqual(report["stop"], "tokens")
         store = Store(self.root / "case")
         calls = workspaces(store, "receiver")
@@ -129,7 +129,7 @@ class Workspaces(unittest.TestCase):
             self.assertGreater(len(call["files"][f"best/{NAME}"].encode()), 100_000)
             # The prompt names the files. It does not carry them.
             self.assertLess(len(call["prompt"]), 5_000)
-        combined = [call for call in workspaces(store) if call["reference"]]
+        combined = [call for call in workspaces(store) if call["reference"] and call["step"] == 1]
         self.assertTrue(combined)
         for call in combined:
             self.assertGreater(len(call["files"][f"reference/{NAME}"].encode()), 100_000)
@@ -251,7 +251,7 @@ class Workspaces(unittest.TestCase):
                 return Reply(error="process failed", turns=[{"input": 5, "output": 5}])
             return reply({"summary": "\n", "change": None})
 
-        report = self.start(offline("solo", stall_rounds=99), script, job, number=7)
+        report = self.start(offline("solo", stall_rounds=99, explore_fixes=0), script, job, number=7)
         reasons = [
             ("protocol_error", f"{NAME} was missing when the call ended"),
             ("protocol_error", f"{NAME} is 50 bytes, over the task's limit of 20"),
@@ -355,7 +355,7 @@ class Workspaces(unittest.TestCase):
     def test_pause_resume_and_fork_with_workspaces(self):
         from prismcore.runtime.engine import fork
 
-        cfg = offline(k=2, depth=2, stall_rounds=99, tokens=6000, parallel=1, explore_weight=100)
+        cfg = offline(k=2, depth=2, stall_rounds=99, tokens=11_500, parallel=1, explore_weight=100)
         whole = self.start(cfg, uneven, task(), name="whole")
         first = self.start(cfg, uneven, task(), pause_when=lambda s: s.calls["receiver"] >= 2)
         self.assertEqual(first["stop"], "paused")
@@ -376,7 +376,7 @@ class Workspaces(unittest.TestCase):
         child = Run.resume(self.root / "fork", provider=provider, scorer=Lines()).execute()
         self.assertEqual(child["stop"], "tokens")
         self.assertEqual(child["inherited"]["calls"]["worker"], resumed["calls"]["worker"])
-        last = workspaces(Store(self.root / "fork"))[-1]
+        last = [c for c in workspaces(Store(self.root / "fork")) if c["step"] == 1][-1]
         self.assertGreaterEqual(len(attempts(last["files"]["context/attempts.jsonl"])), 4)
         self.assertEqual(child, audit(self.root / "fork"))
         self.assertEqual(resumed, audit(self.root / "case"))

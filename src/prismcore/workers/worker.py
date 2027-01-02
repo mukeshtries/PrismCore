@@ -5,7 +5,6 @@ the same prompt and files and compares them with what was stored.
 """
 
 import re
-import shlex
 from importlib.resources import files
 
 from prismtrace.serialization import encode
@@ -36,8 +35,25 @@ IDEAS = "context/ideas.jsonl"
 PATCH = "idea.patch"
 ANALYSIS = "context/analysis.md"
 LIMITS = "context/task_limits.json"
-LOOPS = 5  # Of one optimize round.
 TEMPLATE = dict(root="split", group="split", receiver="receive", recon="recon", redirect="redirect")
+EXPLORE_FIX = (
+    "{last_step}Fix this same idea in `{artifact}`, and then stop. For this task, {metric}. "
+    "The score to beat is {target}.\n\n"
+    "`context/feedback.json` holds the evaluator's feedback for your last step. Fix only this idea; "
+    "do not start a different idea. Edit `{artifact}` in place, then stop and say what you did. "
+    "The harness will score `{artifact}` with the evaluator.\n\n"
+    "# Final message\n\n"
+    "- `summary`: the fix in one or two sentences.\n"
+    "- `change`: what you changed in `{artifact}` and why. Do not put code in this message.\n"
+)
+OPTIMIZE_STEP = (
+    "{last_step}Make one small change to improve `{artifact}`, and then stop. For this task, {metric}.\n\n"
+    "`context/feedback.json` holds the evaluator's feedback for the current version. Edit `{artifact}` "
+    "in place, then stop and say what you did. The harness will score `{artifact}` with the evaluator.\n\n"
+    "# Final message\n\n"
+    "- `summary`: the change in one or two sentences.\n"
+    "- `change`: what you changed in `{artifact}` and why. Do not put code in this message.\n"
+)
 # The candidate fields each role may read. A new field stays hidden until it is listed here.
 FIELDS = dict(
     worker=("id", "kind", "score", "status", "summary", "change", "owner"),
@@ -79,6 +95,51 @@ def inline(name, text):
     """A file as prompt text, in a fence longer than any run of backticks inside it."""
     fence = "`" * max(3, 1 + max(map(len, re.findall("`+", text)), default=0))
     return f"\n\n`{name}`:\n\n{fence}\n{text}\n{fence}"
+
+
+def step_error(status, feedback):
+    """Short error text for a non-ok evaluation, or None."""
+    if status == "ok":
+        return None
+    for row in feedback or ():
+        if not isinstance(row, dict) or row.get("status") == "ok":
+            continue
+        fb = row.get("feedback")
+        if isinstance(fb, dict):
+            for key in ("detail", "error", "message", "reason"):
+                value = fb.get(key)
+                if value is not None:
+                    text = " ".join(str(value).split())
+                    if text:
+                        return text[:400]
+        elif fb is not None:
+            text = " ".join(str(fb).split())
+            if text:
+                return text[:400]
+    return status
+
+
+def last_step_message(last_step, artifact):
+    """Opening text reporting the previous step's result: score or error, and kept or undone."""
+    if not last_step:
+        return ""
+    status = last_step.get("status")
+    score = last_step.get("score")
+    error = last_step.get("error")
+    kept = bool(last_step.get("kept"))
+    decision = "kept" if kept else "undone"
+    if status == "ok" and score is not None:
+        outcome = f"score {score}"
+    elif error:
+        outcome = f"error ({status}): {error}" if status and status != error else f"error: {error}"
+    else:
+        outcome = f"error ({status or 'failed'})"
+    line = f"Last step result: {outcome}; {decision}."
+    if not kept and last_step.get("restored"):
+        kept_score = last_step.get("kept_score")
+        score_note = f" (score {kept_score})" if kept_score is not None else ""
+        line += f" `{artifact}` has been restored to the last kept version{score_note}."
+    return line + "\n\n"
 
 
 class Context:
@@ -209,14 +270,6 @@ class Context:
             direction=describe(track.direction),
         )
 
-    def scoring(self):
-        if self.task.score:
-            return f"Run `{shlex.join(self.task.score)}`. It prints the score as its last line."
-        return (
-            "This task has no scoring command, so measure the score yourself, as closely to the task's own rules "
-            "as you can, and in the same way every time."
-        )
-
     def evidence(self, track, parent):
         """What every worker round is given: the version it starts from and the history of its track."""
         seen = dict(id=parent.id, score=parent.score, status=parent.status, feedback=parent.feedback)
@@ -309,11 +362,44 @@ class Context:
             idea=idea,
             # Sorted, because a replayed task lists its files in the order of the log.
             outline=outline(code | dict(sorted(self.task.support.items()))),
-            scoring=self.scoring(),
+        )
+
+    def explore_fix(self, track, open_round):
+        """A follow-up fix step of an explore round, in the same workspace and session."""
+        name = self.task.artifact
+        last = open_round.last_step or {}
+        seen = dict(
+            step=last.get("step"),
+            score=last.get("score"),
+            status=last.get("status"),
+            feedback=open_round.last_feedback,
+        )
+        if last.get("error"):
+            seen["error"] = last["error"]
+        prompt = (
+            EXPLORE_FIX.format(
+                last_step=last_step_message(open_round.last_step, name),
+                artifact=name,
+                metric=goal(self.task.metric),
+                target=open_round.base.score,
+            )
+            + TEMPLATES["isolation"]
+        )
+        return Request(
+            "worker",
+            track.name,
+            open_round.round,
+            prompt,
+            {FEEDBACK: encode(seen)},
+            name,
+            True,
+            EXPLORE,
+            open_round.session,
+            step=open_round.step,
         )
 
     def optimize(self, track):
-        """A round of small steps from the track's best version, by the agent that made it."""
+        """Step 1 of an optimize round from the track's best version, by the agent that made it."""
         best = track.best
         return self.request(
             "worker",
@@ -324,11 +410,42 @@ class Context:
             "",
             OPTIMIZE,
             best.session,
+            last_step=last_step_message(best.last_step, self.task.artifact),
             metric=goal(self.task.metric),
             version=best.id,
             score=best.score,
-            loops=LOOPS,
-            scoring=self.scoring(),
+        )
+
+    def optimize_step(self, track, open_round):
+        """A follow-up step of an optimize round, in the same workspace and session."""
+        name = self.task.artifact
+        seen = dict(
+            id=open_round.kept_label,
+            score=open_round.kept_score,
+            status=open_round.kept_status,
+            feedback=open_round.kept_feedback,
+        )
+        if open_round.last_step:
+            seen["last_step"] = open_round.last_step
+        prompt = (
+            OPTIMIZE_STEP.format(
+                last_step=last_step_message(open_round.last_step, name),
+                artifact=name,
+                metric=goal(self.task.metric),
+            )
+            + TEMPLATES["isolation"]
+        )
+        return Request(
+            "worker",
+            track.name,
+            open_round.round,
+            prompt,
+            {name: open_round.kept_artifact, FEEDBACK: encode(seen)},
+            name,
+            True,
+            OPTIMIZE,
+            open_round.session,
+            step=open_round.step,
         )
 
 
@@ -339,7 +456,7 @@ class Worker:
         self.context = context
 
     def assignment(self, track, candidates, policy, kind, analysis=None):
-        """The request of a track's next round, the version it starts from, and the other one it combines."""
+        """The request of a track's next round (step 1), the version it starts from, and its reference."""
         if kind == OPTIMIZE:
             return self.context.optimize(track), track.best, None
         parent, ref, note, owners, branch = policy.select(track)
@@ -364,6 +481,12 @@ class Worker:
             branch=branch,
         )
         return request, parent, ref
+
+    def next_step(self, track, open_round):
+        """The request of step 2+ within an open worker round."""
+        if open_round.kind == OPTIMIZE:
+            return self.context.optimize_step(track, open_round)
+        return self.context.explore_fix(track, open_round)
 
     def generate(self, provider, request, cancel, root=None):
         return provider.call(request, cancel, root)

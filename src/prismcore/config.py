@@ -42,6 +42,8 @@ class Config:
     speculative_edit_ratio: float = 0.15
     worth: float = 4.0
     stall_rounds: int = 2
+    optimize_steps: int = 5
+    explore_fixes: int = 3
     harness: str = "codex"
     effort: str = "high"
     model: str = "scripted"
@@ -59,7 +61,7 @@ class Config:
     live: bool = False
 
     def __post_init__(self):
-        for name in ("k", "evaluation_parallel", "min_samples", "stall_rounds"):
+        for name in ("k", "evaluation_parallel", "min_samples", "stall_rounds", "optimize_steps"):
             if not positive(getattr(self, name)):
                 raise ValueError(f"{name} must be a positive integer")
         if self.parallel is not None and not positive(self.parallel):
@@ -72,7 +74,7 @@ class Config:
                 raise ValueError(f"{name} must be set to a positive number of seconds")
         if not nonnegative(self.grace, integer=False):
             raise ValueError("grace must be a nonnegative number of seconds")
-        for name in ("depth", "seed", "speculative_grace", "combine_grace"):
+        for name in ("depth", "seed", "speculative_grace", "combine_grace", "explore_fixes"):
             if not nonnegative(getattr(self, name)):
                 raise ValueError(f"{name} must be a nonnegative integer")
         if (self.depth == 0) != (self.k == 1):

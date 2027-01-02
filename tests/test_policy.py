@@ -323,12 +323,14 @@ class Runs(unittest.TestCase):
             self.assertIn("Bottlenecks", ws["prompt"])
         for role in ("receiver", "worker"):
             for ws in workspaces(store, role):
+                if role == "worker" and ws["step"] != 1:
+                    continue
                 self.assertIn("Bottlenecks", ws["files"].get("context/analysis.md", ""))
 
         # Round 1 has no last_attempt; round 3 sees round 2's failed/regressed attempt (1:2) + diff,
         # and round 4 sees round 3 (or none if round 3 became parent), never accumulating older rounds.
         t1_calls = sorted(
-            [c for c in workspaces(store, "worker") if c["actor"] == "1"],
+            [c for c in workspaces(store, "worker") if c["actor"] == "1" and c["step"] == 1],
             key=lambda c: c["round"],
         )
         self.assertNotIn("context/last_attempt/record.json", t1_calls[0]["files"])
@@ -357,10 +359,11 @@ class Runs(unittest.TestCase):
                     # Large rewrite (> 50% lines changed) that fails evaluation (non-numeric first line).
                     return edit(req, work, "broken\nrewrite-line-1\nrewrite-line-2\nrewrite-line-3\n")
                 if req.round == 2:
-                    # Active speculative branch: prompt explains grace, track_best is exposed, artifact is draft.
-                    self.assertIn("continue the unfinished rewrite", req.prompt)
-                    self.assertIn(f"context/track_best/{req.artifact}", req.files)
-                    self.assertTrue((work / req.artifact).read_text().startswith("broken"))
+                    if req.step == 1:
+                        # Active speculative branch: prompt explains grace, track_best is exposed, artifact is draft.
+                        self.assertIn("continue the unfinished rewrite", req.prompt)
+                        self.assertIn(f"context/track_best/{req.artifact}", req.files)
+                        self.assertTrue((work / req.artifact).read_text().startswith("broken"))
                     return edit(req, work, "broken-still\nrewrite-line-1\nrewrite-line-2\n")
                 if req.round == 3:
                     # Grace (1 round) expired after round 2 -> workspace reverted to initial (100),
@@ -413,12 +416,13 @@ class Runs(unittest.TestCase):
                 if req.round == 4:
                     return edit(req, work, "95\npartial-combine\n")
                 if req.round == 5:
-                    self.assertIn("continue the unfinished combination", req.prompt)
+                    if req.step == 1:
+                        self.assertIn("continue the unfinished combination", req.prompt)
                     return edit(req, work, "55\nfinished-combine\n")
                 return edit(req, work, "90\nfrom-1\n")
             return None
 
-        cfg = small(combine_grace=1, speculative_grace=0)
+        cfg = small(combine_grace=1, speculative_grace=0, explore_fixes=0)
         path, report = self.run_case(cfg, 5, script)
         t1_rows = [r for r in load(path)["worker_rounds"]["records"] if r["track"] == "1"]
         # Each of two tracks keeps its own family, so round 4 starts from 1:1 with the stronger 2:2 as its

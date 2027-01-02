@@ -116,6 +116,9 @@ class Views(unittest.TestCase):
         for role in ("worker", "receiver"):
             for call in workspaces(store, role):
                 files, prompt = call["files"], call["prompt"]
+                if role == "worker" and call["step"] > 1:
+                    self.assertIn("Work only inside this directory", prompt)
+                    continue
                 for file, text in task.support.items():
                     self.assertEqual(files[file], text)
                     self.assertIn(f"`{file}`", prompt)
@@ -189,7 +192,7 @@ class Views(unittest.TestCase):
         ):
             with self.subTest(name):
                 prompt = assigned(Context(routes()), track, policy=policy)[0].prompt
-                first = "Try one idea that could make `route.txt` score better, and then stop. "
+                first = "Build one idea that could make `route.txt` score better, and then stop. "
                 self.assertTrue(prompt.startswith(first + "For this task, lower scores are better.\n"))
                 self.assertIn(direction, prompt)
                 # Every round has exactly one idea: a new one, or one that was chosen for it.
@@ -197,9 +200,6 @@ class Views(unittest.TestCase):
                 self.assertEqual(new in prompt, idea == new)
                 self.assertEqual(prompt.count("Your idea is already chosen: "), idea != new)
                 self.assertRegex(prompt, r"(?i)one idea")
-                self.assertIn("you may fix this idea and nothing else", prompt)
-                self.assertIn("Give up after about three failed attempts.", prompt)
-                self.assertIn("Stop, whether the result is better or worse", prompt)
                 self.assertIn("Never start a second idea", prompt)
                 self.assertNotRegex(prompt, r"\{\w*\}")
                 # Only an assigned direction is explained.
@@ -207,48 +207,46 @@ class Views(unittest.TestCase):
                 self.assertIn("- `route.txt`: 2 lines", prompt)
                 self.assertEqual("- `reference/route.txt`: 2 lines" in prompt, name == "combination")
                 self.common(prompt)
+                self.no_harness_rules(prompt)
 
-    def test_an_optimize_prompt_is_five_loops_on_the_best_version(self):
-        best = replace(candidate("1.1", 50), session="saved")
+    def test_an_optimize_prompt_is_one_step_on_the_best_version(self):
+        last = dict(step=1, score=50, status="ok", kept=True, restored=False, kept_score=50, error=None)
+        best = replace(candidate("1.1", 50), session="saved", last_step=last)
         track = Track("1.1", way("1.1"), best)
         request, parent, reference = assigned(Context(routes()), track, OPTIMIZE)
         self.assertEqual((request.kind, request.session), (OPTIMIZE, "saved"))
         self.assertEqual((parent, reference), (best, None))
         self.assertEqual(request.files["route.txt"], best.artifact)
         prompt = request.prompt
-        self.assertTrue(prompt.startswith("Improve your own version of `route.txt` in exactly 5 small loops"))
-        for part in (
-            "Then do this exactly 5 times:",
-            "1. Make one change to the version you have.",
-            "If the score is better, keep the change. If it is equal or worse",
-            "undo it completely",
-            "After loop 5, stop",
-            "(`1.1:1`), with an official score of 50",
-            "the 5 loops in order, each with the change, its score, and whether you kept or undid it",
-        ):
-            self.assertIn(part, prompt)
+        self.assertTrue(prompt.startswith("Last step result: score 50; kept.\n\nMake one small change"))
+        self.assertIn("(`1.1:1`), with an official score of 50", prompt)
+        self.assertIn("Make one change to `route.txt`, then stop and say what you did.", prompt)
         self.assertNotRegex(prompt, r"\{\w*\}")
         # The agent already knows its direction, and a new idea is not its task.
         self.assertNotRegex(prompt, r"(?i)WAY<|new idea|one idea")
         self.common(prompt)
+        self.no_harness_rules(prompt)
 
     def common(self, prompt):
         """What both kinds of round are told."""
         self.assertIn(routes().public, prompt)
         self.assertIn("must be correct under the task's rules", prompt)
-        self.assertIn("gives it one official score", prompt)
-        self.assertIn("Say what failed and why", prompt)
-        self.assertIn("This task has no scoring command, so measure the score yourself", prompt)
+        self.assertIn("scored by the task's evaluator", prompt)
 
-    def test_both_kinds_name_the_scoring_command(self):
-        scored = Context(replace(routes(), score=["python3", "check.py"]))
-        track = Track("1.1", way("1.1"), candidate("1.1", 50))
-        for kind in (EXPLORE, OPTIMIZE):
-            prompt = assigned(scored, track, kind)[0].prompt
-            self.assertIn("Run `python3 check.py`. It prints the score as its last line.", prompt)
-        for score in ([], "check.py", [1], [""]):
-            with self.assertRaisesRegex(ValueError, "score"):
-                replace(routes(), score=score)
+    def no_harness_rules(self, prompt):
+        """Prompts never tell the agent to count, loop, compare scores, keep, undo, or end the round."""
+        for forbidden in (
+            "small loops",
+            "exact",
+            "loop",
+            "undo",
+            "keep the change",
+            "three failed",
+            "Score it.",
+            "scoring command",
+            "measure the score yourself",
+        ):
+            self.assertNotIn(forbidden, prompt.lower())
 
     def test_the_receiver_prompt_informs_without_deciding(self):
         track = Track("1.1", way("1.1"), candidate("1.1", 50))

@@ -155,7 +155,7 @@ def fork(path, destination, **changes):
         raise ValueError("fork must be outside the parent")
     with parent.lock(shared=True):
         state = replay(parent)
-        if state.held or any(t.busy or t.pair for t in state.tracks.values()):
+        if state.held or state.open_rounds or any(t.busy or t.pair for t in state.tracks.values()):
             raise ValueError("unconsumed assignment or pairing")
         cfg = Config(**(state.cfg.record() | changes))
         args = dict(config=cfg.record(), approval="fork", fork=True)
@@ -306,13 +306,18 @@ class Run:
     def home(self, call):
         return self.store.path / "calls" / call
 
-    def call(self, request, cancel, root, number):
+    def call(self, request, cancel, root, call, number, given):
         try:
             request = deepcopy(request)
             if request.role == "worker":
-                labels = {"call": root.name, "try": number, "track": request.actor, "round": request.round}
-                files = dict(request.files)
-                with self.tracer.watch(root / "work", files, request.artifact, labels):
+                labels = {
+                    "call": call,
+                    "try": number,
+                    "track": request.actor,
+                    "round": request.round,
+                    "step": request.step,
+                }
+                with self.tracer.watch(root / "work", given, request.artifact, labels):
                     result = self.state.worker.generate(self.provider, request, cancel, root)
             else:
                 result = self.provider.call(request, cancel, root)
@@ -331,21 +336,30 @@ class Run:
             # Results are committed in the order they complete, so no track waits for another.
             future.add_done_callback(self.finished.put)
 
+    def cleanup_closed(self, effect):
+        if effect.get("closed_home"):
+            shutil.rmtree(self.home(effect["closed_home"]), ignore_errors=True)
+        for home, _ in effect.get("closed") or ():
+            shutil.rmtree(self.home(home), ignore_errors=True)
+
     def settle(self, eid):
-        self.event("settle", eid=eid, entry=digest(self.evaluator.results[eid]))
+        effect = self.event("settle", eid=eid, entry=digest(self.evaluator.results[eid]))
+        self.cleanup_closed(effect)
 
     def receive(self, call, reply):
         reply.fault = fault_of(reply)
         # A saved session is a record of its own, so the log only names it.
         reply.session = self.store.put(reply.session) if reply.session else None
-        actor = self.state.active[call][0].actor
+        request = self.state.active[call][0]
+        role, actor = request.role, request.actor
         effect = self.event("reply", call=call, response=asdict(reply), elapsed=self.elapsed(reply.duration))
         if effect.get("evaluation"):
             eid = effect["evaluation"]
             self.submit(eid, self.state.pending[eid][0])
         held = effect.get("held")
-        if not held and not effect.get("evaluation"):
+        if role != "worker" and not held:
             shutil.rmtree(self.home(call), ignore_errors=True)
+        self.cleanup_closed(effect)
         if reply.fault in ANSWERED:
             # The model answered. The provider works, and so does this track.
             self.outage_from = None
@@ -403,10 +417,12 @@ class Run:
             self.cancellations[key].set()
         if request.session:
             request = replace(request, session=self.store.get(request.session))
-        root = self.home(key)
+        open_round = self.state.open_rounds.get(request.actor) if request.role == "worker" else None
+        root = self.home(open_round.home if open_round else key)
+        given = dict(open_round.given) if open_round else dict(request.files)
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.tries[key] += 1
-        job = pool.submit(self.call, request, self.cancellations[key], root, self.tries[key])
+        job = pool.submit(self.call, request, self.cancellations[key], root, key, self.tries[key], given)
         self.watch(job, ("reply", key))
 
     def drain_one(self):
@@ -429,8 +445,6 @@ class Run:
             self.receive(key, result)
         elif op == "settle":
             self.settle(key)
-            if key.startswith("proposal-"):
-                shutil.rmtree(self.home(key.removeprefix("proposal-")), ignore_errors=True)
 
     def recover(self):
         s = self.state

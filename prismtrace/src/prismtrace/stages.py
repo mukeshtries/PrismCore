@@ -186,6 +186,8 @@ class Log:
         self.idle = dict.fromkeys(self.paths, 0)  # Attempts in a row without a local gain.
         self.tries, self.calls = Counter(), {}
         self.attempts, self.behaviour, self.receiver_behaviour, self.selections = [], [], [], []
+        self.steps, self.round_steps, self.round_calls = [], {}, {}
+        self.last_behaviour = {}
         self.uses = Counter()  # Per track and parent: the assignments so far.
         self.seen = {}  # Per artifact: the first candidate that had it.
         self.offers, self.exchanges, self.unserved = {}, [], []
@@ -193,7 +195,7 @@ class Log:
         self.dropped = 0  # Offers the run left out because the track had seen them.
         self.offered = {track: set() for track in self.paths}  # The artifacts each track was offered.
         self.snapshots, self.evaluations, self.charges, self.finals = [], [], [], []
-        self.eval_details = {}
+        self.eval_details, self.eval_hits = {}, {}
         self.load_trace(run)
         for op, row in rows[1:]:
             getattr(self, op)(row["args"], row["effect"])
@@ -255,6 +257,8 @@ class Log:
     def start(self, args, effect):
         call = args["call"]
         self.tries[call] += 1
+        step = effect["step"]
+        home = effect["home"]
         self.calls[call] = now = dict(
             call=call,
             number=self.tries[call],
@@ -262,6 +266,8 @@ class Log:
             actor=effect["actor"],
             round=effect["round"],
             kind=effect["kind"],
+            step=step,
+            home=home,
             began=args.get("began") or effect.get("began") or None,
             parent=effect["parent"],
             reference=effect["reference"],
@@ -269,29 +275,55 @@ class Log:
             open=True,
         )
         if now["role"] == "worker":
-            track = now["actor"]
-            self.uses[track, now["parent"]] += 1
-            self.selections.append(
-                dict(
-                    track=track,
-                    round=now["round"],
-                    kind=now["kind"],
-                    call=call,
-                    tokens=self.tokens,
-                    parent=now["parent"],
-                    parent_score=self.score(now["parent"]),
-                    reference=now["reference"],
-                    reference_score=self.score(now["reference"]),
-                    attempts_on_parent=self.uses[track, now["parent"]],
-                    rounds_since_improvement=self.idle[track],
+            self.round_calls.setdefault(home, []).append(call)
+            if step == 1:
+                track = now["actor"]
+                self.uses[track, now["parent"]] += 1
+                self.selections.append(
+                    dict(
+                        track=track,
+                        round=now["round"],
+                        kind=now["kind"],
+                        call=home,
+                        tokens=self.tokens,
+                        parent=now["parent"],
+                        parent_score=self.score(now["parent"]),
+                        reference=now["reference"],
+                        reference_score=self.score(now["reference"]),
+                        attempts_on_parent=self.uses[track, now["parent"]],
+                        rounds_since_improvement=self.idle[track],
+                    )
                 )
-            )
 
     def retry(self, args, effect):
         call = args["call"]
         self.tries[call] += 1
         began = args.get("began") or effect.get("began") or None
         self.calls[call] = dict(self.calls[call], number=self.tries[call], began=began, open=True)
+
+    def record_step(self, call, step_result, evaluation=None):
+        kept = bool(step_result["kept"])
+        row = dict(
+            track=call["actor"],
+            round=call["round"],
+            kind=call["kind"],
+            step=step_result["step"],
+            call=call["call"],
+            home=call["home"],
+            score=step_result["score"],
+            status=step_result["status"],
+            kept=kept,
+            decision="kept" if kept else "undone",
+            error=clip(step_result.get("error")),
+            evaluation=evaluation,
+        )
+        self.steps.append(row)
+        self.round_steps.setdefault(call["home"], []).append(row)
+        idx = self.last_behaviour.get(call["call"])
+        if idx is not None:
+            self.behaviour[idx]["score"] = row["score"]
+            self.behaviour[idx]["kept"] = row["kept"]
+            self.behaviour[idx]["decision"] = row["decision"]
 
     def reply(self, args, effect):
         call, response = self.calls[args["call"]], self.store.get(args["response"])
@@ -327,17 +359,27 @@ class Log:
                 self.dropped += 1
         if effect.get("evaluation"):
             call["artifact"] = effect["artifact"]
+        if effect.get("step_result"):
+            self.record_step(call, effect["step_result"])
         if effect.get("stop"):
-            self.attempt(call, effect["stop"], None, None, None, reason=effect.get("reason"))
+            self.attempt(call, effect["stop"], reason=effect.get("reason"))
+        for home, stop in effect.get("closed") or ():
+            self.attempt(self.calls[home], stop)
 
     def settle(self, args, effect):
         eid, score = effect["evaluation"], effect["score"]
         call = self.calls[eid.removeprefix("proposal-")] if eid.startswith("proposal-") else None
         self.evaluated(effect, call)
+        self.eval_hits[eid] = effect["hit"]
         if eid.startswith("final-"):
             self.finals.append(score)
         elif call:
-            self.attempt(call, effect["stop"], call["artifact"], eid, effect["hit"])
+            if effect.get("step_result"):
+                self.record_step(call, effect["step_result"], evaluation=eid)
+            if effect.get("stop"):
+                self.attempt(call, effect["stop"])
+            for home, stop in effect.get("closed") or ():
+                self.attempt(self.calls[home], stop)
         else:
             self.candidates["initial"] = dict(score=score, artifact=self.initial, author="initial")
             self.seen[self.initial] = "initial"
@@ -358,6 +400,7 @@ class Log:
                 evaluation=eid,
                 track=track,
                 round=number,
+                step=call and call["step"],
                 call=call and call["call"],
                 tokens=self.tokens,
                 split="heldout" if eid.startswith("final-") and self.task["heldout"] else "training",
@@ -414,6 +457,7 @@ class Log:
                 actor=call["actor"],
                 role=call["role"],
                 round=call["round"],
+                step=call["step"],
                 call=call["call"],
                 segment=self.segment,
                 tokens=self.tokens,
@@ -444,7 +488,11 @@ class Log:
                 track=call["actor"],
                 round=call["round"],
                 kind=call["kind"],
+                step=call["step"],
                 call=call["call"],
+                score=None,
+                kept=None,
+                decision=None,
                 tokens=self.tokens if reply else None,
                 began=call["began"],
                 seconds=reply and reply["duration"],
@@ -472,6 +520,7 @@ class Log:
             )
             | {"try": call["number"]}
         )
+        self.last_behaviour[call["call"]] = len(self.behaviour) - 1
 
     def behave_receiver(self, call, reply, effect):
         events = reply["events"] if reply and reply["workspace"] else None
@@ -551,8 +600,12 @@ class Log:
                 | {"try": call["number"]}
             )
 
-    def attempt(self, call, stop, artifact, eid, hit, reason=None):
+    def attempt(self, call, stop, reason=None):
         row, track = stop["attempt"], call["actor"]
+        home = stop["home"]
+        artifact = stop["artifact"]
+        eid = stop["evaluation"]
+        hit = self.eval_hits.get(eid) if eid else None
         parent, reference = row["parent"], row["reference"]
         added = removed = same = seen = first = None
         if artifact is not None:
@@ -573,15 +626,18 @@ class Log:
         if row["local"]:
             self.holds[track] = row["id"]
         self.best = row["best"]
-        tries = [(call["call"], n) for n in range(1, call["number"] + 1)]
+        round_calls = self.round_calls.get(home, [call["call"]])
+        tries = [(cid, n) for cid in round_calls for n in range(1, self.calls[cid]["number"] + 1)]
         traced = [key for key in tries if key in self.traced]
+        step_fields = ("step", "call", "score", "status", "kept", "decision", "error", "evaluation")
+        steps = [{k: step[k] for k in step_fields} for step in self.round_steps.get(home, ())]
         self.attempts.append(
             dict(
                 id=row["id"],
                 track=track,
                 round=call["round"],
                 kind=row["kind"],
-                call=call["call"],
+                call=home,
                 tokens=row["tokens"],
                 parent=parent,
                 parent_score=self.score(parent),
@@ -608,6 +664,8 @@ class Log:
                 earlier=first,
                 evaluation=eid,
                 cache_hit=hit,
+                step_count=len(steps),
+                steps=steps,
                 candidate_versions=sum(
                     v["kind"] == "candidate" for key in traced for v in self.versions.get(key, ())
                 )
@@ -881,8 +939,12 @@ def summarize(run):
     outcomes = dict(Counter(row["outcome"] for row in log.attempts))
     kinds = {}
     for row in log.attempts:
-        of = kinds.setdefault(row["kind"], dict(rounds=0, improved_track=0, improved_run=0, tokens=0))
+        of = kinds.setdefault(
+            row["kind"], dict(rounds=0, steps=0, kept_steps=0, improved_track=0, improved_run=0, tokens=0)
+        )
         of["rounds"] += 1
+        of["steps"] += row["step_count"]
+        of["kept_steps"] += sum(bool(step["kept"]) for step in row["steps"])
         of["improved_track"] += bool(row["improved_track"])
         of["improved_run"] += bool(row["improved_run"])
         of["tokens"] += row["cost"]
@@ -980,6 +1042,7 @@ def summarize(run):
             tokens_since_last_improvement=spent["tokens_since_last_improvement"],
             cost=spent["total"]["cost"],
             attempts=len(log.attempts),
+            steps=len(log.steps),
             improvements=len(improvements),
         ),
         roles=roles,
@@ -987,6 +1050,24 @@ def summarize(run):
         kinds=kinds,
         outcomes=outcomes,
         progress=progress,
+        steps=[
+            {
+                k: step[k]
+                for k in (
+                    "track",
+                    "round",
+                    "kind",
+                    "step",
+                    "call",
+                    "score",
+                    "status",
+                    "kept",
+                    "decision",
+                    "error",
+                )
+            }
+            for step in log.steps
+        ],
         recent_failures=recent_failures,
         recent_failed_commands=failed_cmds,
         diversity=diversity,
@@ -1017,7 +1098,8 @@ def format_summary(data):
         lines.append("Roles: " + ", ".join(parts))
     if data["kinds"]:
         parts = [
-            f"{kind}={row['rounds']} ({row['improved_track']} track gains, {row['tokens']:,} tokens)"
+            f"{kind}={row['rounds']} ({row['steps']} steps, {row['kept_steps']} kept, "
+            f"{row['improved_track']} track gains, {row['tokens']:,} tokens)"
             for kind, row in sorted(data["kinds"].items())
         ]
         lines.append("Rounds: " + ", ".join(parts))
@@ -1039,6 +1121,17 @@ def format_summary(data):
                 f"gains={row['improvements']} idle={row['idle_rounds']} "
                 f"tok/rnd={tok} edits/rnd={ver} cmds/rnd={cmd} sec/rnd={sec}"
             )
+    if data.get("steps"):
+        lines.append("Steps:")
+        grouped = {}
+        for row in data["steps"]:
+            grouped.setdefault((row["track"], row["round"], row["kind"]), []).append(row)
+        for (track, round_no, kind), rows in grouped.items():
+            parts = []
+            for row in rows:
+                val = f"score={row['score']}" if row["score"] is not None else f"status={row['status']}"
+                parts.append(f"#{row['step']} {val} {row['decision']}")
+            lines.append(f"  {track}:r{round_no} ({kind}): " + ", ".join(parts))
     if data["improvements"]:
         lines.append("Global improvements:")
         for row in data["improvements"]:

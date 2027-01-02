@@ -739,6 +739,7 @@ class Kernel(unittest.TestCase):
                 | {
                     "context/feedback.json",
                     "context/attempts.jsonl",
+                    "context/analysis.md",
                     "score.py",
                 },
             )

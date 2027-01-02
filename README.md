@@ -6,7 +6,7 @@ It runs locally, has no runtime dependencies and defaults to a deterministic off
 
 ## Features
 
-- **Two kinds of round.** In an explore round a fresh agent builds one new idea, scores it and stops. In an optimize round the agent that made a track's best version goes on in a copy of its session and makes five small changes, keeping only what scores better.
+- **Two kinds of round.** The harness runs each round step by step, scoring every step with the real evaluator and reporting the result at the start of the next message. In an explore round a fresh agent builds one new idea and gets up to 3 fix steps if it does not beat the target. In an optimize round the agent that made a track's best version goes on in a copy of its session for 5 single-change steps, and the harness keeps better versions and restores the last kept file otherwise.
 - **Progress decides.** A track explores until that stops paying. Then the best tracks optimize and the others get a new direction. A track that gains too little is offered the ideas of others, and a breakthrough is offered to all.
 - **Private workspaces.** Workers and receivers are agents with tools. Each call gets a fresh directory holding exactly the files it may see. Only direction generation is a tool-free call.
 - **Trusted evaluation.** The task defines its evaluator and its limits. A trusted driver computes every score and runs untrusted candidates in a sandboxed child process. Held-out data stays outside every workspace.

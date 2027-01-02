@@ -29,15 +29,14 @@ class Cli(unittest.TestCase):
         calls = dict(recon=1, root=1, group=3)
         self.assertEqual(preview, dict(k=3, depth=2, tracks=9, calls=calls, tokens=100000))
         # A run needs no profile and no model: nine tracks with the fake one.
-        result = self.cli("run", self.path, "--seed", "17")
+        result = self.cli("run", self.path, "--seed", "17", "--tokens", "15000")
         self.assertEqual((result["live"], result["stop"], len(result["actors"])), (False, "tokens", 14))
         self.assertEqual(result, self.cli("audit", self.path))
         self.assertEqual(result, self.cli("report", self.path))
         self.assertEqual({row["kind"] for row in result["trace"]}, {"explore", "optimize"})
         self.assertTrue(any(row["reference"] for row in result["trace"]))
-        self.assertTrue(
-            any(row["score"] > result["winner"]["ancestry"]["initial"]["score"] for row in result["trace"])
-        )
+        self.assertLess(result["winner"]["score"], result["winner"]["ancestry"]["initial"]["score"])
+        self.assertTrue(any(row["score"] > result["winner"]["score"] for row in result["trace"]))
         self.assertEqual((self.path / "winner.txt").read_text(), result["winner"]["artifact"])
 
     def test_live_gates_and_errors(self):
